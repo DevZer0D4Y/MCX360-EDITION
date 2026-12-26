@@ -1,0 +1,4 @@
+// Windows resources: the app icon (the same artwork as iOS, Mac and Android).
+// ID 1 is the icon Explorer and the taskbar show; SDL also loads it for the
+// window via SDL_HINT_WINDOWS_INTRESOURCE_ICON.
+1 ICON "mc360.ico"

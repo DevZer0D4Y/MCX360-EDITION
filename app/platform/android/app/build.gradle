@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = "com.devz.mc360"
+    compileSdk 35
+    defaultConfig {
+        applicationId "com.devz.mc360"
+        // Vulkan 1.1 and ASharedMemory_create are both API 26+; the native
+        // libraries are built against android-28.
+        minSdk 28
+        targetSdk 35
+        versionCode 1
+        versionName "1.0"
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.debug
+        }
+    }
+    // The native libraries are produced by the project's own CMake presets, not
+    // by Gradle: the recompiled sources need the host rexglue CLI to be
+    // generated first, which Gradle knows nothing about. They are copied into
+    // src/main/jniLibs/arm64-v8a by platform/android/stage-libs.sh.
+    packagingOptions {
+        jniLibs {
+            // These are already stripped/optimised; keep them page-aligned and
+            // extractable so dlopen by soname works.
+            useLegacyPackaging = true
+        }
+    }
+    lint {
+        abortOnError = false
+    }
+}
+
+dependencies {
+}
