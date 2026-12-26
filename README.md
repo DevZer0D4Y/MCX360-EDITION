@@ -67,11 +67,9 @@ tu/
 
 The title update is required. It supplies the game's updated textures, items, fonts and audio, and without it the game falls back to broken content.
 
-## Step 3: Install and add your game
+## Step 3: Install on your system
 
-Download the build for your system from the Releases page.
-
-Every version uses the same folder layout inside its data folder (listed for each system below):
+Download the build for your system from the [Releases](../../releases) page, then follow its section below. Every version uses the same layout inside its **data folder**:
 
 ```
 game/          ← everything from Step 1 (default.xex directly inside)
@@ -79,27 +77,154 @@ tu/            ← everything from Step 2 (default.xexp directly inside)
 mc360.toml     ← settings (created automatically)
 ```
 
+`game/` must contain `default.xex` directly, not inside another subfolder. The same applies to `default.xexp` in `tu/`.
+
+---
+
 ### Windows
 
-1. Unzip **`MCX360-Windows.zip`** anywhere you can write to (not `Program Files`).
-2. Copy your files into the `game` and `tu` folders next to `MCX360 Edition.exe`. That folder is the data folder.
-3. Run **`MCX360 Edition.exe`**.
+**Needs:** Windows 10 or 11 (64-bit) and a graphics card with Vulkan 1.2 drivers (any NVIDIA, AMD or Intel GPU from the last several years with up-to-date drivers).
+
+#### 1. Install
+
+1. Download **`MCX360-Windows.zip`**.
+2. Right-click it → **Extract All…** and pick a folder you can write to, for example `Documents\MCX360` or `D:\Games\MCX360`. Don't use `Program Files`: the game saves next to itself and Windows blocks that there.
+3. You now have a folder like this:
+   ```
+   MCX360-Windows/
+   ├── MCX360 Edition.exe
+   ├── rexruntime.dll
+   ├── rexgpu-xenos.dll
+   ├── README.txt
+   ├── game/          ← empty, your disc files go here
+   └── tu/            ← empty, Title Update 9 goes here
+   ```
+
+#### 2. Add your game
+
+1. Copy everything from Step 1 into the **`game`** folder (so `game\default.xex` exists).
+2. Copy everything from Step 2 into the **`tu`** folder (so `tu\default.xexp` exists).
+
+On Windows the data folder is **the folder the `.exe` is in**, so the game, your saves (`userdata`) and `mc360.toml` all live there. Moving the whole folder moves everything.
+
+#### 3. Play
+
+1. Double-click **`MCX360 Edition.exe`**.
+2. If **Windows protected your PC** appears, click **More info → Run anyway**. The game isn't signed with a paid certificate, so SmartScreen warns the first time.
+3. The first launch takes a little longer while shaders are prepared.
+
+Press **F11** for fullscreen, **F4** to change controls, **F10** for all settings.
+
+#### Windows troubleshooting
+
+- **"VCRUNTIME140.dll" or "MSVCP140.dll was not found":** install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) and launch again.
+- **The window opens and closes, or an error mentions Vulkan:** update your graphics driver from NVIDIA, AMD or Intel's website.
+- **A laptop with two GPUs runs slowly:** in **Settings → System → Display → Graphics**, add `MCX360 Edition.exe` and set it to **High performance**.
+- **Logs and crash reports:** the `logs` folder next to the `.exe`. After a crash it also contains `crash.dmp`.
+
+---
 
 ### macOS
 
-1. Unzip **`MCX360-Mac.zip`** and move **MCX360.app** to Applications.
-2. The app is not notarized. The first time, right-click it and choose **Open**, or allow it under **System Settings → Privacy & Security**.
-3. The data folder is **`Documents/MCX360`** in your home folder. Launching the app once creates it; copy your `game` and `tu` folders into it.
+**Needs:** a Mac with Apple Silicon (M1 or newer) and macOS 13 or later.
+
+#### 1. Install
+
+1. Download **`MCX360-Mac.zip`** and double-click it to unzip.
+2. Drag **MCX360.app** into your **Applications** folder.
+3. The app isn't notarized by Apple, so the first time you open it:
+   - right-click (or Control-click) **MCX360.app** → **Open** → **Open**, or
+   - try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+4. If macOS says the app **"is damaged and can't be opened"**, open Terminal and run:
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/MCX360.app
+   ```
+   then open it again.
+
+#### 2. Add your game
+
+1. Launch the app once. It creates the data folder **`MCX360`** inside your **Documents** folder (`~/Documents/MCX360`). If macOS asks whether MCX360 may access your Documents folder, click **Allow**.
+2. Quit the app.
+3. Open **Finder → Documents → MCX360** and copy in your folders:
+   ```
+   Documents/MCX360/
+   ├── game/          ← everything from Step 1
+   ├── tu/            ← everything from Step 2
+   └── mc360.toml
+   ```
+
+#### 3. Play
+
+Open **MCX360** from Applications or Launchpad. Press **F11** (or **fn + F11**) for fullscreen, **F4** to change controls, **F10** for all settings.
+
+Your saves are in `Documents/MCX360/userdata`.
+
+#### macOS troubleshooting
+
+- **Nothing happens or the app closes right away:** check that `Documents/MCX360/game/default.xex` exists.
+- **F-keys change brightness or volume instead:** hold **fn**, or turn on **System Settings → Keyboard → Keyboard Shortcuts → Function Keys → Use F1, F2, etc. keys as standard function keys**.
+- **Logs:** right-click **MCX360.app → Show Package Contents → Contents → MacOS → logs**.
+
+---
 
 ### Linux
 
-1. Extract **`MCX360-Linux-x86_64.tar.gz`**.
-2. Run **`./mcx360`** once. It creates the data folder **`~/MCX360`**.
-3. Copy your `game` and `tu` folders into `~/MCX360` and run `./mcx360` again.
+**Needs:** a 64-bit x86 PC, a distribution with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Linux Mint 21, Arch and newer), and working Vulkan drivers. X11 and Wayland both work.
 
-You need working Vulkan drivers (Mesa for AMD and Intel, or NVIDIA's driver).
+#### 1. Install Vulkan drivers (if you don't have them)
+
+Check with `vulkaninfo --summary`. If that command is missing or shows no GPU, install the drivers:
+
+| Distribution | AMD and Intel | NVIDIA |
+|---|---|---|
+| Ubuntu, Debian, Mint | `sudo apt install mesa-vulkan-drivers vulkan-tools` | the proprietary driver (Additional Drivers / `ubuntu-drivers`) |
+| Fedora | `sudo dnf install mesa-vulkan-drivers vulkan-tools` | the RPM Fusion `akmod-nvidia` driver |
+| Arch, Manjaro | `sudo pacman -S vulkan-radeon` (AMD) or `vulkan-intel` (Intel), plus `vulkan-tools` | `sudo pacman -S nvidia-utils` |
+
+#### 2. Install
+
+```sh
+tar -xzf MCX360-Linux-x86_64.tar.gz
+cd MCX360-Linux-x86_64
+chmod +x mcx360
+```
+
+The folder contains `mcx360`, `librexruntime.so`, `librexgpu-xenos.so` and `README.txt`. Keep them together; the game loads its libraries from its own folder.
+
+#### 3. Add your game
+
+1. Run `./mcx360` once. It creates the data folder **`~/MCX360`** and closes because the game isn't there yet.
+2. Copy your folders into it:
+   ```
+   ~/MCX360/
+   ├── game/          ← everything from Step 1
+   ├── tu/            ← everything from Step 2
+   └── mc360.toml
+   ```
+
+#### 4. Play
+
+```sh
+cd MCX360-Linux-x86_64
+./mcx360
+```
+
+Press **F11** for fullscreen, **F4** to change controls, **F10** for all settings. Your saves are in `~/MCX360/userdata`.
+
+#### Linux troubleshooting
+
+- **"cannot open shared object file":** run `./mcx360` from inside its folder, with the two `.so` files next to it.
+- **"version `GLIBC_2.35' not found":** your distribution is too old; use one from the list above.
+- **Black window or a Vulkan error:** check `vulkaninfo --summary` and install the drivers from step 1.
+- **No sound:** the game plays silently if no sound device is available. Make sure PipeWire or PulseAudio is running.
+- **Logs:** the `logs` folder next to `mcx360`.
+
+---
 
 ### iPhone
+
+**Needs:** iOS 16 or later.
+
 
 Download **`MCX360Edition.ipa`** from the Releases page and sideload it with any of these:
 
@@ -129,8 +254,6 @@ The IPA is unsigned; your sideloading tool signs it with your own Apple ID.
    │   └── res/
    └── mc360.toml     ← settings (created automatically)
    ```
-
-`game/` must contain `default.xex` directly, not inside another subfolder. The same applies to `default.xexp` in `tu/`.
 
 ## Step 4: Play
 
