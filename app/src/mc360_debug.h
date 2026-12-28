@@ -51,7 +51,14 @@
 #include <rex/system/xmemory.h>
 #include <rex/ui/presenter.h>
 
+#include <rex/cvar.h>
+#include <rex/input/apppad/app_pad_input_driver.h>
+
+#include "mc360_panel.h"
+
 class Mc360Debug {
+  std::unique_ptr<mc360::panel::Bridge> panel_;  // "panel" command
+
  public:
   Mc360Debug(rex::ui::WindowedAppContext& ctx, std::function<rex::Runtime*()> runtime,
              std::filesystem::path dir)
@@ -520,6 +527,49 @@ class Mc360Debug {
         node = parent;
       }
       DumpXui(gm, node, 0, 0.0f, 0.0f, out);
+      return;
+    }
+    if (cmd == "set") {
+      // set NAME VALUE: a setting, while running.
+      std::string name, value;
+      in >> name >> value;
+      out << (rex::cvar::SetFlagByName(name, value) ? "ok\n" : "no such setting\n");
+      return;
+    }
+    if (cmd == "toggle") {
+      // toggle N: a panel button; prints the open screen after it settled.
+      int n = 0;
+      in >> n;
+      if (!panel_) panel_ = std::make_unique<mc360::panel::Bridge>(runtime_);
+#if defined(__ANDROID__)
+      panel_->Toggle(n, [](uint16_t b) { rex::input::apppad::Pulse(b, 120); });
+#else
+      // No app pad on desktop: the keys bound to the same buttons.
+      panel_->Toggle(n, [](uint16_t b) {
+        const char* key = b == 0x8000 ? "E" : b == 0x4000 ? "C" : "Escape";
+        rex::input::mnk::DebugInjectKey(key, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        rex::input::mnk::DebugInjectKey(key, false);
+      });
+#endif
+      std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+      out << "open screen " << panel_->OpenScreen() << "\n";
+      return;
+    }
+    if (cmd == "panel") {
+      // What the second-screen panel would show; the map goes to map.raw.
+      if (!panel_) panel_ = std::make_unique<mc360::panel::Bridge>(runtime_);
+      float v[mc360::panel::Bridge::kSnapshotSize];
+      panel_->Snapshot(v);
+      for (float x : v) out << x << " ";
+      out << "\nmap version " << mc360::map::g_state.version.load() << " origin "
+          << mc360::map::g_state.origin_x.load() << " " << mc360::map::g_state.origin_z.load()
+          << " font bytes " << panel_->ReadGameFile("res\\1_2_2\\font\\default.png").size() << "\n";
+      std::ofstream raw(dir_ / "map.raw", std::ios::binary);
+      for (const auto& p : mc360::map::g_state.argb) {
+        const uint32_t c = p.load();
+        raw.write(reinterpret_cast<const char*>(&c), 4);
+      }
       return;
     }
     if (cmd == "shot") {

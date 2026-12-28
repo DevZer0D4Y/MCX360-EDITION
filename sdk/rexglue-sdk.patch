@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9b3cdf5..5301c25 100644
+index 9b3cdf5..d018ffb 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -1,7 +1,22 @@
@@ -54,7 +54,7 @@ index 9b3cdf5..5301c25 100644
  )
  
  # Platform detection (supports AMD64 and ARM64)
-@@ -149,7 +178,23 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+@@ -149,7 +178,25 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
      list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
  endif()
  
@@ -68,6 +68,8 @@ index 9b3cdf5..5301c25 100644
 +        message(FATAL_ERROR "Unsupported Android architecture: ${REX_TARGET_PROCESSOR}")
 +    endif()
 +    add_compile_definitions(REX_PLATFORM_LINUX=1 REX_PLATFORM_ANDROID=1)
++    # Call our own functions directly instead of through the PLT.
++    add_link_options(-Wl,-Bsymbolic-functions)
 +elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 +    if(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
 +        set(REX_PLATFORM "ios-arm64")
@@ -79,7 +81,7 @@ index 9b3cdf5..5301c25 100644
      if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
          set(REX_PLATFORM "win-amd64")
      elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
-@@ -259,8 +304,10 @@ add_subdirectory(src/audio)
+@@ -259,8 +306,10 @@ add_subdirectory(src/audio)
  add_subdirectory(src/graphics)
  add_subdirectory(src/system)
  add_subdirectory(src/kernel)
@@ -92,7 +94,7 @@ index 9b3cdf5..5301c25 100644
  
  # Add tests subdirectory if tests are enabled
  if(REXGLUE_BUILD_TESTS)
-@@ -283,6 +330,7 @@ message(STATUS "  Graphics: D3D12=${REXGLUE_USE_D3D12} Vulkan=${REXGLUE_USE_VULK
+@@ -283,6 +332,7 @@ message(STATUS "  Graphics: D3D12=${REXGLUE_USE_D3D12} Vulkan=${REXGLUE_USE_VULK
  message(STATUS "  FidelityFX: ${REXGLUE_ENABLE_FIDELITYFX}")
  message(STATUS "  Tracy: ${REXGLUE_ENABLE_TRACY}")
  message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
@@ -469,6 +471,126 @@ index 2cf24c4..64a05d5 100644
  REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
  REXCVAR_DECLARE(bool, readback_memexport);
  REXCVAR_DECLARE(bool, readback_memexport_fast);
+diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
+index 3bbd52e..95f7b81 100644
+--- a/include/rex/graphics/pipeline/render_target/cache.h
++++ b/include/rex/graphics/pipeline/render_target/cache.h
+@@ -488,6 +488,10 @@ class RenderTargetCache {
+   virtual bool IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat format) const = 0;
+ 
+   void ResetAccumulatedRenderTargets() { are_accumulated_render_targets_valid_ = false; }
++  // Whether this render target has the latest contents of its first length_tiles.
++  bool IsUpToDate(RenderTargetKey key, uint32_t length_tiles) const {
++    return !WouldOwnershipChangeRequireTransfers(key, 0, length_tiles);
++  }
+   RenderTarget* const* last_update_accumulated_render_targets() const {
+     assert_true(GetPath() == Path::kHostRenderTargets);
+     return last_update_accumulated_render_targets_;
+diff --git a/include/rex/graphics/pipeline/shader/spirv_builder.h b/include/rex/graphics/pipeline/shader/spirv_builder.h
+index dbd6b01..9e19ba9 100644
+--- a/include/rex/graphics/pipeline/shader/spirv_builder.h
++++ b/include/rex/graphics/pipeline/shader/spirv_builder.h
+@@ -34,6 +34,10 @@ class SpirvBuilder : public spv::Builder {
+   spv::Id createQuadOp(spv::Op op_code, spv::Id type_id, spv::Id operand1, spv::Id operand2,
+                        spv::Id operand3, spv::Id operand4);
+ 
++  // Whether createNoContraction* actually decorate (exact results only matter
++  // where they must match between shaders, such as in vertex positions).
++  void SetNoContractionAllowed(bool allowed) { no_contraction_allowed_ = allowed; }
++
+   spv::Id createNoContractionUnaryOp(spv::Op op_code, spv::Id type_id, spv::Id operand);
+   spv::Id createNoContractionBinOp(spv::Op op_code, spv::Id type_id, spv::Id operand1,
+                                    spv::Id operand2);
+@@ -141,6 +145,9 @@ class SpirvBuilder : public spv::Builder {
+ 
+     Branch current_branch_ = Branch::kSelection;
+   };
++
++ private:
++  bool no_contraction_allowed_ = true;
+ };
+ 
+ }  // namespace rex::graphics
+diff --git a/include/rex/graphics/pipeline/shader/spirv_translator.h b/include/rex/graphics/pipeline/shader/spirv_translator.h
+index dce3dbf..0caa32e 100644
+--- a/include/rex/graphics/pipeline/shader/spirv_translator.h
++++ b/include/rex/graphics/pipeline/shader/spirv_translator.h
+@@ -33,7 +33,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
+     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
+     // prototyping stage (easier to do small granular updates with an
+     // incremental counter).
+-    static constexpr uint32_t kVersion = 12;
++    static constexpr uint32_t kVersion = 16;
+ 
+     enum class DepthStencilMode : uint32_t {
+       kNoModifiers,
+@@ -70,6 +70,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
+       Shader::HostVertexShaderType host_vertex_shader_type : Shader::kHostVertexShaderTypeBitCount;
+       // For domain host vertex shader types only, xenos::TessellationMode.
+       uint32_t tessellation_mode : 2;
++      // Whether all the vertex buffers have the byte order in fetch_endian
++      // (otherwise it's checked in the shader).
++      uint32_t fetch_endian_known : 1;
++      uint32_t fetch_endian : 2;
++      // Same as pixel.plain_textures.
++      uint32_t plain_textures : 1;
+     } vertex;
+     struct PixelShaderModification {
+       // uint32_t 0.
+@@ -88,6 +94,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
+       uint32_t param_gen_point : 1;
+       // For host render targets - depth / stencil output mode.
+       DepthStencilMode depth_stencil_mode : 3;
++      // Every texture the shader fetches has only unsigned components (no
++      // signed, biased or gamma ones) and no result exponent bias, so a fetch
++      // is one sample of the unsigned view, with its LOD from the hardware.
++      uint32_t plain_textures : 1;
++      // Alpha to coverage is off, though early depth testing isn't possible: no
++      // need for a sample mask output (having one stops tiled GPUs from
++      // rejecting hidden pixels before shading them).
++      uint32_t alpha_to_mask_off : 1;
+     } pixel;
+     uint64_t value = 0;
+ 
+@@ -399,6 +413,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
+ 
+     bool demote_to_helper_invocation;
+     bool sample_rate_shading;
++    bool storage_buffer_array_dynamic_indexing;
+   };
+ 
+   SpirvShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
+@@ -428,6 +443,18 @@ class SpirvShaderTranslator : public ShaderTranslator {
+     }
+     return 2;
+   }
++  // On Android, when the memory is split into two bindings, there's a third one
++  // for the 256 MB in the middle. A vertex buffer is then always entirely in one
++  // of them, the same for the whole draw, so vertex fetching doesn't need to
++  // branch for every value it loads.
++  static constexpr uint32_t GetSharedMemoryStorageBufferCount(uint32_t count_log2) {
++#if defined(__ANDROID__)
++    if (count_log2 == 1) {
++      return 3;
++    }
++#endif
++    return uint32_t(1) << count_log2;
++  }
+   uint32_t GetSharedMemoryStorageBufferCountLog2() const {
+     return GetSharedMemoryStorageBufferCountLog2(features_.max_storage_buffer_range);
+   }
+@@ -658,7 +685,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
+   // Perform endian swap of a uint4 vector.
+   spv::Id EndianSwap128Uint4(spv::Id value, spv::Id endian);
+ 
+-  spv::Id LoadUint32FromSharedMemory(spv::Id address_dwords_int);
++  // binding and binding_start_dwords_int are optional: where the address is known
++  // to be, if it's the same for the entire draw.
++  spv::Id LoadUint32FromSharedMemory(spv::Id address_dwords_int, spv::Id binding = spv::NoResult,
++                                     spv::Id binding_start_dwords_int = spv::NoResult);
+   // If `replace_mask` is provided, the bits specified in the mask will be
+   // replaced with those from the value via OpAtomicAnd/Or.
+   // Bits of `value` not in `replace_mask` will be ignored.
 diff --git a/include/rex/graphics/primitive_processor.h b/include/rex/graphics/primitive_processor.h
 index 2945731..96bd05a 100644
 --- a/include/rex/graphics/primitive_processor.h
@@ -494,6 +616,381 @@ index 2945731..96bd05a 100644
    bool convert_quad_lists_to_triangle_lists_ = false;
    bool expand_point_sprites_in_vs_ = false;
    bool expand_rectangle_lists_in_vs_ = false;
+diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
+index 4d85a2b..bf07281 100644
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -137,6 +137,8 @@ class SharedMemory {
+   // MakeRangeValid has page granularity). upload_page_ranges are sorted in
+   // ascending address order, so front and back can be used to determine the
+   // overall bounds of pages to be uploaded.
++  // Called for everything requested, after uploading it if needed.
++  virtual void RangesRequested(const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {}
+   virtual bool UploadRanges(
+       const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) = 0;
+ 
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 696ff48..ca11a46 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -189,6 +189,25 @@ class VulkanCommandProcessor : public CommandProcessor {
+                               bool skip_if_equal = true);
+   // Returns whether any barriers have been submitted - if true is returned, the
+   // render pass will also be closed.
++#if defined(__ANDROID__)
++  // Direct3D 9 clears with 4x MSAA, for speed, whatever the buffers are bound with.
++  // Here that means converting the images to 4x MSAA and back: on tile-based GPUs,
++  // several milliseconds each time. If the latest contents are in the 1x MSAA
++  // images, clears those, and returns true.
++  bool ClearWithout4xMsaa(xenos::PrimitiveType prim_type, uint32_t index_count,
++                              const Shader& vertex_shader, const Shader* pixel_shader,
++                              reg::RB_DEPTHCONTROL normalized_depth_control);
++#endif
++  // For tile-based GPUs: until the end, commands and barriers are recorded to be
++  // executed before the current render pass, without splitting it. The caller
++  // must know that nothing in the pass so far depends on them. False if not
++  // possible.
++  bool BeginRecordingBeforePass();
++  void EndRecordingBeforePass();
++
++  bool IsInRenderPass() const {
++    return in_render_pass_ && current_render_pass_ != VK_NULL_HANDLE;
++  }
+   bool SubmitBarriers(bool force_end_render_pass);
+ 
+   // If not started yet, begins a render pass from the render target cache.
+@@ -566,6 +585,25 @@ class VulkanCommandProcessor : public CommandProcessor {
+   // Temporary storage with reusable memory for writing image and sampler
+   // descriptors.
+   std::vector<VkDescriptorImageInfo> descriptor_write_image_info_;
++  // Descriptor sets written for the current submission, by the hash of what's
++  // in them, so draws using the same things don't need new ones.
++  std::unordered_map<uint64_t, VkDescriptorSet> submission_descriptor_sets_;
++
++  // Makes the fetch constants stay the same when only the address of the vertex
++  // buffer changes, returns the index of the first vertex then.
++  uint32_t RebaseVertexFetch(
++      const VulkanShader& vertex_shader,
++      const PrimitiveProcessor::ProcessingResult& primitive_processing_result);
++  // Used instead of the registers if fetch_constants_are_rebased_.
++  uint32_t fetch_constants_rebased_[6 * 32];
++  bool fetch_constants_are_rebased_ = false;
++  // Whether they are in the current constant buffer.
++  bool fetch_constants_rebased_written_ = false;
++  std::unordered_map<uint64_t, bool> vertex_index_only_for_fetch_;
++
++  bool recording_before_pass_ = false;
++  // Whether the guest constant buffers are bound with dynamic offsets.
++  bool constants_dynamic_offsets_ = false;
+ 
+   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> uniform_buffer_pool_;
+ 
+@@ -588,9 +626,11 @@ class VulkanCommandProcessor : public CommandProcessor {
+   // Direct3D 12 PIX warnings.
+   static constexpr uint32_t kLinkedTypeDescriptorPoolSetCount = 32768;
+   static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBuffer;
++  static const VkDescriptorPoolSize kDescriptorPoolSizeConstants;
+   static const VkDescriptorPoolSize kDescriptorPoolSizeStorageBuffer;
+   static const VkDescriptorPoolSize kDescriptorPoolSizeTextures[2];
+   ui::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_uniform_buffer_;
++  ui::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_constants_;
+   ui::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_storage_buffer_;
+   std::deque<UsedSingleTransientDescriptor> single_transient_descriptors_used_;
+   std::array<std::vector<VkDescriptorSet>, size_t(SingleTransientDescriptorLayout::kCount)>
+diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
+index 9d2a848..d8141c2 100644
+--- a/include/rex/graphics/vulkan/deferred_command_buffer.h
++++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
+@@ -10,6 +10,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <utility>
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -43,6 +45,14 @@ class DeferredCommandBuffer {
+       clear_values_offset = arguments_size;
+       arguments_size += sizeof(VkClearValue) * clear_value_count;
+     }
++    if (kTileRenderer) {
++      pass_begin_ = clear_value_count ? SIZE_MAX : command_stream_.size();
++      hoist_end_ = SIZE_MAX;
++      draw_count_before_pass_ = draw_count_;
++      pass_clears_.clear();
++      pass_x0_ = pass_y0_ = INT32_MAX;
++      pass_x1_ = pass_y1_ = 0;
++    }
+     uint8_t* args_ptr =
+         reinterpret_cast<uint8_t*>(WriteCommand(Command::kVkBeginRenderPass, arguments_size));
+     auto& args = *reinterpret_cast<ArgsVkBeginRenderPass*>(args_ptr);
+@@ -87,6 +97,12 @@ class DeferredCommandBuffer {
+   }
+ 
+   void CmdVkBindIndexBuffer(VkBuffer buffer, VkDeviceSize offset, VkIndexType index_type) {
++    if (index_buffer_ == buffer && index_offset_ == offset && index_type_ == index_type) {
++      return;
++    }
++    index_buffer_ = buffer;
++    index_offset_ = offset;
++    index_type_ = index_type;
+     auto& args = *reinterpret_cast<ArgsVkBindIndexBuffer*>(
+         WriteCommand(Command::kVkBindIndexBuffer, sizeof(ArgsVkBindIndexBuffer)));
+     args.buffer = buffer;
+@@ -131,6 +147,10 @@ class DeferredCommandBuffer {
+     auto& args = *reinterpret_cast<ArgsVkClearAttachments*>(args_ptr);
+     args.attachment_count = attachment_count;
+     args.rect_count = rect_count;
++    if (kTileRenderer && pass_begin_ != SIZE_MAX) {
++      pass_clears_.emplace_back(reinterpret_cast<uintmax_t*>(args_ptr) - command_stream_.data(),
++                                rects_offset);
++    }
+     attachments_out = reinterpret_cast<VkClearAttachment*>(args_ptr + attachments_offset);
+     rects_out = reinterpret_cast<VkClearRect*>(args_ptr + rects_offset);
+   }
+@@ -234,7 +254,9 @@ class DeferredCommandBuffer {
+ 
+   void CmdVkDraw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                  uint32_t first_instance) {
++    ExtendPassArea(scissor_);
+     auto& args = *reinterpret_cast<ArgsVkDraw*>(WriteCommand(Command::kVkDraw, sizeof(ArgsVkDraw)));
++    ++draw_count_;
+     args.vertex_count = vertex_count;
+     args.instance_count = instance_count;
+     args.first_vertex = first_vertex;
+@@ -243,8 +265,11 @@ class DeferredCommandBuffer {
+ 
+   void CmdVkDrawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+                         int32_t vertex_offset, uint32_t first_instance) {
++    ExtendPassArea(scissor_);
+     auto& args = *reinterpret_cast<ArgsVkDrawIndexed*>(
+         WriteCommand(Command::kVkDrawIndexed, sizeof(ArgsVkDrawIndexed)));
++    last_draw_end_ = command_stream_.size();
++    ++draw_count_;
+     args.index_count = index_count;
+     args.instance_count = instance_count;
+     args.first_index = first_index;
+@@ -252,6 +277,26 @@ class DeferredCommandBuffer {
+     args.first_instance = first_instance;
+   }
+ 
++  // For triangles made of quads, 6 indices for 4 vertices from the beginning of
++  // the index buffer: if nothing was recorded since the last draw, and it ends
++  // where this one begins, draws them together.
++  bool ExtendLastQuadDraw(uint32_t index_count, int32_t vertex_offset) {
++    if (!last_draw_end_ || last_draw_end_ != command_stream_.size()) {
++      return false;
++    }
++    auto& args = *reinterpret_cast<ArgsVkDrawIndexed*>(
++        command_stream_.data() + last_draw_end_ -
++        (sizeof(ArgsVkDrawIndexed) + sizeof(uintmax_t) - 1) / sizeof(uintmax_t));
++    if (args.index_count % 6 || index_count % 6 || args.first_index || args.instance_count != 1 ||
++        (args.index_count + index_count) / 6 * 4 > UINT16_MAX ||
++        int64_t(args.vertex_offset) + args.index_count / 6 * 4 != vertex_offset) {
++      return false;
++    }
++    args.index_count += index_count;
++    ++draw_count_;
++    return true;
++  }
++
+   void CmdVkEndQuery(VkQueryPool query_pool, uint32_t query) {
+     auto& args = *reinterpret_cast<ArgsVkEndQuery*>(
+         WriteCommand(Command::kVkEndQuery, sizeof(ArgsVkEndQuery)));
+@@ -259,7 +304,35 @@ class DeferredCommandBuffer {
+     args.query = query;
+   }
+ 
+-  void CmdVkEndRenderPass() { WriteCommand(Command::kVkEndRenderPass, 0); }
++  void CmdVkEndRenderPass() {
++    if (kTileRenderer) {
++      LimitPassArea();
++      pass_begin_ = SIZE_MAX;
++    }
++    WriteCommand(Command::kVkEndRenderPass, 0);
++  }
++
++  // For tile-based GPUs, where ending a render pass writes the whole image to
++  // memory and beginning one reads it back: records a copy into a buffer so
++  // that it's executed before the current render pass, without splitting it.
++  // The caller must know that nothing in the pass so far reads what is being
++  // written. False if there's no pass this can be done for.
++  bool HoistCopyBeforeRenderPass(VkBuffer src_buffer, VkBuffer dst_buffer, uint32_t region_count,
++                                 const VkBufferCopy* regions, VkPipelineStageFlags read_stages,
++                                 VkAccessFlags read_access);
++
++  // The same for any commands recorded between these, with their own barriers.
++  // Draws recorded so far in total, and before the current render pass.
++  uint64_t draw_count() const { return draw_count_; }
++  uint64_t draw_count_before_pass() const { return draw_count_before_pass_; }
++  bool BeginHoist() {
++    if (!kTileRenderer || pass_begin_ == SIZE_MAX) {
++      return false;
++    }
++    hoist_start_ = command_stream_.size();
++    return true;
++  }
++  void EndHoist();
+ 
+   // Dynamic rendering (VK_KHR_dynamic_rendering / Vulkan 1.3).
+   void CmdVkBeginRendering(const VkRenderingInfo* rendering_info);
+@@ -314,6 +387,9 @@ class DeferredCommandBuffer {
+     uint8_t* args_ptr = reinterpret_cast<uint8_t*>(
+         WriteCommand(Command::kVkSetScissor, header_size + sizeof(VkRect2D) * scissor_count));
+     auto& args = *reinterpret_cast<ArgsVkSetScissor*>(args_ptr);
++    if (scissor_count) {
++      scissor_ = scissors[0];
++    }
+     args.first_scissor = first_scissor;
+     args.scissor_count = scissor_count;
+     std::memcpy(args_ptr + header_size, scissors, sizeof(VkRect2D) * scissor_count);
+@@ -579,6 +655,45 @@ class DeferredCommandBuffer {
+ 
+   void* WriteCommand(Command command, size_t arguments_size_bytes);
+ 
++#if defined(__ANDROID__)
++  static constexpr bool kTileRenderer = true;
++#else
++  static constexpr bool kTileRenderer = false;
++#endif
++  static constexpr VkRect2D kUnknownScissor = {{0, 0}, {INT32_MAX, INT32_MAX}};
++
++  void ExtendPassArea(const VkRect2D& rect) {
++    if (!kTileRenderer || !rect.extent.width || !rect.extent.height) {
++      return;
++    }
++    pass_x0_ = std::min(pass_x0_, rect.offset.x);
++    pass_y0_ = std::min(pass_y0_, rect.offset.y);
++    pass_x1_ = std::max(pass_x1_, int64_t(rect.offset.x) + rect.extent.width);
++    pass_y1_ = std::max(pass_y1_, int64_t(rect.offset.y) + rect.extent.height);
++  }
++  // Shrinks the area of the current render pass to what is drawn in it.
++  void LimitPassArea();
++
++  // Offsets in the stream. The current render pass (SIZE_MAX if none), and the
++  // place for more hoisted copies.
++  size_t pass_begin_ = SIZE_MAX;
++  // Bound now, not to bind the same one again for every draw.
++  VkBuffer index_buffer_ = VK_NULL_HANDLE;
++  VkDeviceSize index_offset_ = 0;
++  VkIndexType index_type_ = VK_INDEX_TYPE_MAX_ENUM;
++  size_t hoist_end_ = SIZE_MAX;
++  size_t hoist_start_ = SIZE_MAX;
++  // The end of the last indexed draw, 0 if none.
++  size_t last_draw_end_ = 0;
++  uint64_t draw_count_ = 0;
++  uint64_t draw_count_before_pass_ = 0;
++  void MovePass(size_t added);
++  // Arguments and the offset of the rectangles in them.
++  std::vector<std::pair<size_t, size_t>> pass_clears_;
++  VkRect2D scissor_ = kUnknownScissor;
++  int32_t pass_x0_ = INT32_MAX, pass_y0_ = INT32_MAX;
++  int64_t pass_x1_ = 0, pass_y1_ = 0;
++
+   const VulkanCommandProcessor& command_processor_;
+ 
+   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 34f7033..fa4424c 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -115,6 +115,18 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   RenderPassKey last_update_render_pass_key() const { return last_update_render_pass_key_; }
+   VkRenderPass last_update_render_pass() const { return last_update_render_pass_; }
+   const Framebuffer* last_update_framebuffer() const { return last_update_framebuffer_; }
++  // Whether the latest contents of the first tile_rows of a render target are in
++  // its 1x MSAA image (format is the storage format of the depth or the color).
++  bool Is1xUpToDate(bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles, uint32_t format,
++                    uint32_t tile_rows) const {
++    RenderTargetKey key;
++    key.base_tiles = base_tiles;
++    key.pitch_tiles_at_32bpp = pitch_tiles;
++    key.msaa_samples = xenos::MsaaSamples::k1X;
++    key.is_depth = is_depth;
++    key.resource_format = format;
++    return IsUpToDate(key, tile_rows * pitch_tiles);
++  }
+   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,
+                                          uint32_t* color_attachment_count_out,
+                                          VkRenderingAttachmentInfo* depth_attachment,
+diff --git a/include/rex/graphics/vulkan/shared_memory.h b/include/rex/graphics/vulkan/shared_memory.h
+index 104bdad..23ca451 100644
+--- a/include/rex/graphics/vulkan/shared_memory.h
++++ b/include/rex/graphics/vulkan/shared_memory.h
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <memory>
+ #include <utility>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include <rex/graphics/shared_memory.h>
+@@ -53,6 +54,25 @@ class VulkanSharedMemory : public SharedMemory {
+   bool AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
+                                         uint32_t length_allocations) override;
+ 
++#if defined(__ANDROID__)
++  void RangesRequested(const std::vector<std::pair<uint32_t, uint32_t>>& ranges) override;
++
++ public:
++  // Forgets what the render pass has read, except for what the draw now being
++  // prepared (it goes to the next one) has requested.
++  void RenderPassEnded() {
++    pass_blocks_.clear();
++    MarkRead(draw_ranges_);
++  }
++  void DrawRecorded() { draw_ranges_.clear(); }
++  // Whether the current render pass only reads the buffer, so what is read from
++  // it now is the same as before the pass.
++  bool IsOnlyReadInPass() const {
++    return last_usage_ == Usage::kRead && !last_written_range_.second;
++  }
++
++ protected:
++#endif
+   bool UploadRanges(const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) override;
+ 
+  private:
+@@ -67,6 +87,15 @@ class VulkanSharedMemory : public SharedMemory {
+   // Single for non-sparse, every allocation so far for sparse.
+   std::vector<VkDeviceMemory> buffer_memory_;
+ 
++#if defined(__ANDROID__)
++  // Pages (a bit for each) possibly read by the current render pass, by block
++  // of 64. Kept small: cleared for every pass.
++  std::unordered_map<uint32_t, uint64_t> pass_blocks_;
++  std::vector<std::pair<uint32_t, uint32_t>> draw_ranges_;
++  void MarkRead(const std::vector<std::pair<uint32_t, uint32_t>>& ranges);
++  bool CanHoistUpload(const std::vector<std::pair<uint32_t, uint32_t>>& page_ranges) const;
++#endif
++
+   Usage last_usage_;
+   std::pair<uint32_t, uint32_t> last_written_range_;
+ 
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 04856ee..95bba5c 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -209,6 +209,10 @@ class VulkanTextureCache final : public TextureCache {
+       return old_usage;
+     }
+ 
++    // The number, in the command buffer, of the last draw that may use it.
++    uint64_t last_draw() const { return last_draw_; }
++    void SetLastDraw(uint64_t draw) { last_draw_ = draw; }
++
+     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
+     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+ 
+@@ -262,6 +266,7 @@ class VulkanTextureCache final : public TextureCache {
+ 
+     VkImage image_;
+     VmaAllocation allocation_;
++    uint64_t last_draw_ = 0;
+ 
+     Usage usage_ = Usage::kUndefined;
+ 
 diff --git a/include/rex/input/apppad/app_pad_input_driver.h b/include/rex/input/apppad/app_pad_input_driver.h
 new file mode 100644
 index 0000000..3b111fe
@@ -1522,6 +2019,18 @@ index 4379d60..62571da 100644
  }  // namespace rex
 +
 +#endif  // REX_PLATFORM_GNU_LINUX
+diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
+index 947817f..5f4e338 100644
+--- a/include/rex/ui/vulkan/device.h
++++ b/include/rex/ui/vulkan/device.h
+@@ -100,6 +100,7 @@ class VulkanDevice {
+     bool geometryShader = false;
+     bool tessellationShader = false;
+     bool sampleRateShading = false;
++    bool shaderStorageBufferArrayDynamicIndexing = false;
+     bool depthClamp = false;
+     bool fillModeNonSolid = false;
+     bool samplerAnisotropy = false;
 diff --git a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
 index 71e7473..c96a7aa 100644
 --- a/include/rex/ui/window_sdl.h
@@ -2658,6 +3167,43 @@ index 0000000..d919024
 +}  // namespace rex
 +
 +#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index ef5bdf4..e5b0f8b 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -184,6 +184,12 @@ class PosixFileHandle : public FileHandle {
+   PosixFileHandle(std::filesystem::path path, int handle)
+       : FileHandle(std::move(path)), handle_(handle) {}
+   ~PosixFileHandle() override {
++#if REX_PLATFORM_ANDROID
++    // Saves: without this a finished save sits in the page cache, and a device
++    // that is switched off or runs flat within the next minute or so comes back
++    // with an empty savegame.
++    if (modified_) fsync(handle_);
++#endif
+     close(handle_);
+     handle_ = -1;
+   }
+@@ -205,13 +211,18 @@ class PosixFileHandle : public FileHandle {
+       return false;
+     }
+     *out_bytes_written = static_cast<size_t>(out);
++    modified_ = true;
+     return true;
+   }
+-  bool SetLength(size_t length) override { return ftruncate(handle_, length) >= 0 ? true : false; }
++  bool SetLength(size_t length) override {
++    modified_ = true;
++    return ftruncate(handle_, length) >= 0;
++  }
+   void Flush() override { fsync(handle_); }
+ 
+  private:
+   int handle_ = -1;
++  bool modified_ = false;
+ };
+ 
+ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path& path,
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
 index 1645848..55db87e 100644
 --- a/src/core/logging.cpp
@@ -2965,7 +3511,7 @@ index b52bf39..5925812 100644
 +}
 +#endif
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..1f2140d 100644
+index 9ac8d15..072aa45 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -13,6 +13,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
@@ -3163,7 +3709,57 @@ index 9ac8d15..1f2140d 100644
      return true;
    }
  
-@@ -978,9 +1046,17 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -764,6 +832,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   uint64_t affinity_mask() {
+     WaitStarted();
++    if (IsFinished()) {
++      return 0;
++    }
+ #if defined(__APPLE__)
+     // macOS doesn't expose Linux-style pthread affinity masks; report every
+     // logical processor as available.
+@@ -795,6 +866,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   void set_affinity_mask(uint64_t mask) {
+     WaitStarted();
++    if (IsFinished()) {
++      return;
++    }
+ #if defined(__APPLE__)
+     // macOS doesn't expose Linux-style pthread affinity masks; keep this a
+     // no-op so higher layers can build and run.
+@@ -821,6 +895,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   int priority() {
+     WaitStarted();
++    if (IsFinished()) {
++      return -1;
++    }
+     int policy;
+     sched_param param{};
+     int ret = pthread_getschedparam(thread_, &policy, &param);
+@@ -833,6 +910,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   void set_priority(int new_priority) {
+     WaitStarted();
++    if (IsFinished()) {
++      return;
++    }
+     sched_param param{};
+     param.sched_priority = new_priority;
+     int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
+@@ -939,6 +1019,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     bool is_current_thread = pthread_self() == thread_;
+     {
+       std::unique_lock<std::mutex> lock(state_mutex_);
++      if (state_ == State::kFinished) {
++        return false;
++      }
+       if (out_previous_suspend_count) {
+         *out_previous_suspend_count = suspend_count_;
+       }
+@@ -978,9 +1061,17 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
        exit_code_ = exit_code;
        signaled_ = true;
@@ -3182,7 +3778,43 @@ index 9ac8d15..1f2140d 100644
        pthread_exit(reinterpret_cast<void*>(exit_code));
      } else {
  #if REX_PLATFORM_ANDROID
-@@ -1437,8 +1513,24 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -995,6 +1086,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     }
+   }
+ 
++  bool IsFinished() const {
++    std::lock_guard<std::mutex> lock(state_mutex_);
++    return state_ == State::kFinished;
++  }
++
+   void WaitStarted() const {
+     std::unique_lock<std::mutex> lock(state_mutex_);
+     state_signal_.wait(lock, [this] { return state_ != State::kUninitialized; });
+@@ -1013,7 +1109,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
+  private:
+   static void* ThreadStartRoutine(void* parameter);
+   inline bool signaled() const override { return signaled_; }
++  // Called with mutex_ held. A finished thread stays signaled, so the guest may
++  // wait on it any number of times (the game does when it stops its server after
++  // a save), but the pthread may only be joined once: joining it again is
++  // undefined, and Android aborts the process for it.
+   inline void post_execution() override {
++    if (joined_) {
++      return;
++    }
++    joined_ = true;
+     if (thread_) {
+       pthread_join(thread_, nullptr);
+     }
+@@ -1027,6 +1131,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ #endif
+   }
+   pthread_t thread_;
++  bool joined_ = false;  // Protected by mutex_
+   bool signaled_;
+   int exit_code_;
+   State state_;             // Protected by state_mutex_
+@@ -1437,8 +1542,24 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
                                         [thread] { return thread->handle_.suspend_count_ == 0; });
    }
  
@@ -3207,7 +3839,7 @@ index 9ac8d15..1f2140d 100644
    {
      std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
      thread->handle_.state_ = State::kFinished;
-@@ -1448,7 +1540,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1448,7 +1569,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
      std::unique_lock<std::mutex> lock(thread->handle_.mutex_);
      thread->handle_.exit_code_ = 0;
      thread->handle_.signaled_ = true;
@@ -3458,7 +4090,7 @@ index 8f2fcb0..6c59ba6 100644
  
  void GraphicsSystem::ClearCaches() {
 diff --git a/src/graphics/pipeline/shader/spirv_builder.cpp b/src/graphics/pipeline/shader/spirv_builder.cpp
-index fe0aa4e..0222dbe 100644
+index fe0aa4e..dd2ef14 100644
 --- a/src/graphics/pipeline/shader/spirv_builder.cpp
 +++ b/src/graphics/pipeline/shader/spirv_builder.cpp
 @@ -9,6 +9,8 @@
@@ -3479,19 +4111,29 @@ index fe0aa4e..0222dbe 100644
  namespace rex::graphics {
  
  spv::Id SpirvBuilder::createQuadOp(spv::Op op_code, spv::Id type_id, spv::Id operand1,
-@@ -49,7 +53,9 @@ spv::Id SpirvBuilder::createNoContractionUnaryOp(spv::Op op_code, spv::Id type_i
+@@ -42,14 +46,18 @@ spv::Id SpirvBuilder::createQuadOp(spv::Op op_code, spv::Id type_id, spv::Id ope
+ spv::Id SpirvBuilder::createNoContractionUnaryOp(spv::Op op_code, spv::Id type_id,
+                                                  spv::Id operand) {
+   spv::Id result = createUnaryOp(op_code, type_id, operand);
+-  addDecoration(result, spv::DecorationNoContraction);
++  if (no_contraction_allowed_) {
++    addDecoration(result, spv::DecorationNoContraction);
++  }
+   return result;
+ }
+ 
  spv::Id SpirvBuilder::createNoContractionBinOp(spv::Op op_code, spv::Id type_id, spv::Id operand1,
                                                 spv::Id operand2) {
    spv::Id result = createBinOp(op_code, type_id, operand1, operand2);
 -  addDecoration(result, spv::DecorationNoContraction);
-+  if (REXCVAR_GET(shader_no_contraction)) {
++  if (no_contraction_allowed_ && REXCVAR_GET(shader_no_contraction)) {
 +    addDecoration(result, spv::DecorationNoContraction);
 +  }
    return result;
  }
  
 diff --git a/src/graphics/pipeline/shader/spirv_translator.cpp b/src/graphics/pipeline/shader/spirv_translator.cpp
-index 1774f97..cb1cf86 100644
+index 1774f97..f479c32 100644
 --- a/src/graphics/pipeline/shader/spirv_translator.cpp
 +++ b/src/graphics/pipeline/shader/spirv_translator.cpp
 @@ -21,11 +21,14 @@
@@ -3509,7 +4151,57 @@ index 1774f97..cb1cf86 100644
  namespace rex::graphics {
  
  SpirvShaderTranslator::Features::Features(bool all)
-@@ -2924,7 +2927,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
+@@ -42,7 +45,8 @@ SpirvShaderTranslator::Features::Features(bool all)
+       rounding_mode_rte_float32(all),
+       fragment_shader_sample_interlock(all),
+       demote_to_helper_invocation(all),
+-      sample_rate_shading(all) {}
++      sample_rate_shading(all),
++      storage_buffer_array_dynamic_indexing(all) {}
+ 
+ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const vulkan_device)
+     : max_storage_buffer_range(vulkan_device->properties().maxStorageBufferRange),
+@@ -59,7 +63,9 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const
+       rounding_mode_rte_float32(vulkan_device->properties().shaderRoundingModeRTEFloat32),
+       fragment_shader_sample_interlock(vulkan_device->properties().fragmentShaderSampleInterlock),
+       demote_to_helper_invocation(vulkan_device->properties().shaderDemoteToHelperInvocation),
+-      sample_rate_shading(vulkan_device->properties().sampleRateShading) {
++      sample_rate_shading(vulkan_device->properties().sampleRateShading),
++      storage_buffer_array_dynamic_indexing(
++          vulkan_device->properties().shaderStorageBufferArrayDynamicIndexing) {
+   const uint32_t vulkan_api_version = vulkan_device->properties().apiVersion;
+   if (vulkan_api_version >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+     spirv_version = spv::Spv_1_5;
+@@ -175,6 +181,8 @@ void SpirvShaderTranslator::StartTranslation() {
+   // TODO(Triang3l): Logger.
+   builder_ = std::make_unique<SpirvBuilder>(features_.spirv_version, (kSpirvMagicToolId << 16) | 1,
+                                             nullptr);
++  builder_->SetNoContractionAllowed(
++      !(is_pixel_shader() && GetSpirvShaderModification().pixel.plain_textures));
+ 
+   builder_->addCapability(IsSpirvTessEvalShader() ? spv::CapabilityTessellation
+                                                   : spv::CapabilityShader);
+@@ -438,7 +446,8 @@ void SpirvShaderTranslator::StartTranslation() {
+     builder_->addDecoration(type_shared_memory, features_.spirv_version >= spv::Spv_1_3
+                                                     ? spv::DecorationBlock
+                                                     : spv::DecorationBufferBlock);
+-    unsigned int shared_memory_binding_count = 1 << GetSharedMemoryStorageBufferCountLog2();
++    unsigned int shared_memory_binding_count =
++        GetSharedMemoryStorageBufferCount(GetSharedMemoryStorageBufferCountLog2());
+     if (shared_memory_binding_count > 1) {
+       type_shared_memory = builder_->makeArrayType(
+           type_shared_memory, builder_->makeUintConstant(shared_memory_binding_count), 0);
+@@ -2892,7 +2901,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
+       float24_depth_conversion && !current_shader().writes_depth();
+   bool alpha_to_coverage_possible = !is_depth_only_fragment_shader_ &&
+                                     current_shader().writes_color_target(0) &&
+-                                    !IsExecutionModeEarlyFragmentTests();
++                                    !IsExecutionModeEarlyFragmentTests() &&
++                                    !GetSpirvShaderModification().pixel.alpha_to_mask_off;
+ 
+   // Fragment coordinates.
+   // TODO(Triang3l): More conditions - alpha to coverage (if RT 0 is written,
+@@ -2924,7 +2934,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
      // SampleMask depends on SampleRateShading in some SPIR-V revisions.
      builder_->addCapability(spv::CapabilitySampleRateShading);
    }
@@ -3519,6 +4211,288 @@ index 1774f97..cb1cf86 100644
      input_sample_id_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput, type_int_,
                                                  "gl_SampleID");
      builder_->addDecoration(input_sample_id_, spv::DecorationFlat);
+@@ -3968,6 +3979,30 @@ spv::Id SpirvShaderTranslator::EndianSwap32Uint(spv::Id value, spv::Id endian) {
+     const_uint_16_typed = const_uint_16_scalar;
+   }
+ 
++  if (builder_->isConstantScalar(endian)) {
++    // Known at translation time - no branches.
++    const auto endian_known = xenos::Endian(builder_->getConstantScalar(endian));
++    if (endian_known == xenos::Endian::k8in16 || endian_known == xenos::Endian::k8in32) {
++      value = builder_->createBinOp(
++          spv::OpBitwiseOr, type,
++          builder_->createBinOp(
++              spv::OpBitwiseAnd, type,
++              builder_->createBinOp(spv::OpShiftRightLogical, type, value, const_uint_8_typed),
++              const_uint_00ff00ff_typed),
++          builder_->createBinOp(
++              spv::OpShiftLeftLogical, type,
++              builder_->createBinOp(spv::OpBitwiseAnd, type, value, const_uint_00ff00ff_typed),
++              const_uint_8_typed));
++    }
++    if (endian_known == xenos::Endian::k8in32 || endian_known == xenos::Endian::k16in32) {
++      value = builder_->createQuadOp(
++          spv::OpBitFieldInsert, type,
++          builder_->createBinOp(spv::OpShiftRightLogical, type, value, const_uint_16_typed), value,
++          builder_->makeIntConstant(16), builder_->makeIntConstant(16));
++    }
++    return value;
++  }
++
+   // 8-in-16 or one half of 8-in-32 (doing 8-in-16 swap).
+   spv::Id is_8in16 = builder_->createBinOp(
+       spv::OpIEqual, type_bool_, endian,
+@@ -4051,7 +4086,9 @@ spv::Id SpirvShaderTranslator::EndianSwap128Uint4(spv::Id value, spv::Id endian)
+   return EndianSwap32Uint(value, endian);
+ }
+ 
+-spv::Id SpirvShaderTranslator::LoadUint32FromSharedMemory(spv::Id address_dwords_int) {
++spv::Id SpirvShaderTranslator::LoadUint32FromSharedMemory(spv::Id address_dwords_int,
++                                                          spv::Id binding,
++                                                          spv::Id binding_start_dwords_int) {
+   spv::StorageClass storage_class = features_.spirv_version >= spv::Spv_1_3
+                                         ? spv::StorageClassStorageBuffer
+                                         : spv::StorageClassUniform;
+@@ -4069,6 +4106,17 @@ spv::Id SpirvShaderTranslator::LoadUint32FromSharedMemory(spv::Id address_dwords
+         spv::NoPrecision);
+   }
+ 
++  if (binding != spv::NoResult) {
++    id_vector_temp_.clear();
++    id_vector_temp_.push_back(binding);
++    id_vector_temp_.push_back(const_int_0_);
++    id_vector_temp_.push_back(builder_->createBinOp(spv::OpISub, type_int_, address_dwords_int,
++                                                    binding_start_dwords_int));
++    return builder_->createLoad(
++        builder_->createAccessChain(storage_class, buffers_shared_memory_, id_vector_temp_),
++        spv::NoPrecision);
++  }
++
+   // The memory is split into multiple bindings - check which binding to load
+   // from. 29 is log2(512 MB), but addressing in dwords (4 B). Not indexing the
+   // array with the variable itself because it needs non-uniform storage buffer
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+index 9ce3bb4..b6db0e0 100644
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -102,6 +102,39 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
+     return;
+   }
+ 
++  // If the memory is split into bindings, find which one has this buffer: by the
++  // base address, which is the same for the entire draw.
++  spv::Id memory_binding = spv::NoResult, memory_binding_start = spv::NoResult;
++#if defined(__ANDROID__)
++  if (GetSharedMemoryStorageBufferCountLog2() == 1 &&
++      features_.storage_buffer_array_dynamic_indexing) {
++    builder_->addCapability(spv::CapabilityStorageBufferArrayDynamicIndexing);
++    id_vector_temp_.clear();
++    id_vector_temp_.push_back(const_int_0_);
++    id_vector_temp_.push_back(builder_->makeIntConstant(int(fetch_constant_word_0_index >> 2)));
++    id_vector_temp_.push_back(builder_->makeIntConstant(int(fetch_constant_word_0_index & 3)));
++    spv::Id base =
++        builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
++                                                         uniform_fetch_constants_, id_vector_temp_),
++                             spv::NoPrecision);
++    // 128 MB quarters 0, 1, 2, 3 -> bindings 0, 2 (the middle), 1, 1.
++    spv::Id quarter = builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, base,
++                                            builder_->makeUintConstant(27),
++                                            builder_->makeUintConstant(2));
++    spv::Id is_middle = builder_->createBinOp(spv::OpIEqual, type_bool_, quarter,
++                                              builder_->makeUintConstant(1));
++    spv::Id half = builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, quarter,
++                                         builder_->makeUintConstant(1));
++    memory_binding = builder_->createTriOp(spv::OpSelect, type_uint_, is_middle,
++                                           builder_->makeUintConstant(2), half);
++    memory_binding_start = builder_->createTriOp(
++        spv::OpSelect, type_int_, is_middle, builder_->makeIntConstant(1 << 25),
++        builder_->createUnaryOp(spv::OpBitcast, type_int_,
++                                builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, half,
++                                                      builder_->makeUintConstant(26))));
++  }
++#endif
++
+   // Load the needed words.
+   unsigned int word_composite_indices[4] = {};
+   spv::Id word_composite_constituents[4];
+@@ -123,7 +156,8 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
+     // any games relying on out-of-bounds access. On Adreno 200 on Android (LG
+     // P705), however, words (not full elements) out of glBufferData bounds
+     // contain 0.
+-    word_composite_constituents[word_count++] = LoadUint32FromSharedMemory(word_address);
++    word_composite_constituents[word_count++] = 
++        LoadUint32FromSharedMemory(word_address, memory_binding, memory_binding_start);
+   }
+   spv::Id words;
+   if (word_count > 1) {
+@@ -152,9 +186,12 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
+       builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
+                                                        uniform_fetch_constants_, id_vector_temp_),
+                            spv::NoPrecision);
++  const Modification fetch_modification = GetSpirvShaderModification();
+   words = EndianSwap32Uint(
+-      words, builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1,
+-                                   builder_->makeUintConstant(0b11)));
++      words, is_vertex_shader() && fetch_modification.vertex.fetch_endian_known
++                 ? builder_->makeUintConstant(fetch_modification.vertex.fetch_endian)
++                 : builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1,
++                                         builder_->makeUintConstant(0b11)));
+ 
+   spv::Id result = spv::NoResult;
+ 
+@@ -1371,6 +1408,10 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+ 
+         // Extract the signedness for each component of the swizzled result, and
+         // get which bindings (unsigned and signed) are needed.
++        // See Modification::PixelShaderModification::plain_textures.
++        const bool plain_texture =
++            is_pixel_shader() ? GetSpirvShaderModification().pixel.plain_textures
++                              : GetSpirvShaderModification().vertex.plain_textures;
+         spv::Id swizzled_signs[4] = {};
+         spv::Id result_is_signed[4] = {};
+         spv::Id is_all_signed = spv::NoResult;
+@@ -1378,7 +1419,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+         spv::Id const_uint_2 = builder_->makeUintConstant(2);
+         spv::Id const_uint_sign_signed =
+             builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned));
+-        {
++        if (plain_texture) {
++          for (spv::Id& component_is_signed : result_is_signed) {
++            component_is_signed = builder_->makeBoolConstant(false);
++          }
++        } else {
+           uint32_t result_remaining_components = used_result_nonzero_components;
+           uint32_t result_component_index;
+           while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
+@@ -1406,7 +1451,8 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+           }
+         }
+         spv::Id is_any_unsigned =
+-            builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, is_all_signed);
++            plain_texture ? spv::NoResult
++                          : builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, is_all_signed);
+ 
+         // Load the fetch constant word 4, needed unconditionally for LOD
+         // biasing, for result exponent biasing, and conditionally for stacked
+@@ -1454,7 +1500,12 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+         // k2D.
+         // 3D vectors for k3DOrStacked, kCube.
+         spv::Id gradients_h = spv::NoResult, gradients_v = spv::NoResult;
+-        if (use_computed_lod) {
++        // The implicit LOD plus a bias is the same LOD as from the scaled
++        // coarse derivatives, but mobile GPUs sample with gradients far slower.
++        const bool use_implicit_lod = plain_texture && use_computed_lod &&
++                                      !instr.attributes.use_register_gradients &&
++                                      instr.dimension != xenos::FetchOpDimension::k3DOrStacked;
++        if (use_computed_lod && !use_implicit_lod) {
+           // TODO(Triang3l): Gradient exponent adjustment is currently not done
+           // in getCompTexLOD, so not doing it here too for now. Apply the
+           // gradient exponent biases from the word 4 of the fetch constant in
+@@ -1615,9 +1666,13 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+ 
+         // Sample the texture.
+         spv::ImageOperandsMask image_operands_mask =
+-            use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask;
++            use_implicit_lod
++                ? spv::ImageOperandsBiasMask
++                : (use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask);
+         spv::Id sample_result_unsigned, sample_result_signed;
+-        if (!use_computed_lod) {
++        if (use_implicit_lod) {
++          texture_parameters.bias = lod;
++        } else if (!use_computed_lod) {
+           texture_parameters.lod = lod;
+         }
+         if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {
+@@ -1837,7 +1892,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+           sample_result_signed =
+               if_data_is_3d.createMergePhi(sample_result_signed_3d, sample_result_signed_stacked);
+         } else {
+-          if (use_computed_lod) {
++          if (use_computed_lod && !use_implicit_lod) {
+             texture_parameters.gradX = gradients_h;
+             texture_parameters.gradY = gradients_v;
+           }
+@@ -1939,7 +1994,16 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+         // to gamma-correct.
+         spv::Id const_float_2 = builder_->makeFloatConstant(2.0f);
+         spv::Id const_float_minus_1 = builder_->makeFloatConstant(-1.0f);
+-        {
++        if (plain_texture) {
++          if (features_.image_view_format_swizzle) {
++            for (uint32_t i = 0; i < 4; ++i) {
++              if (used_result_nonzero_components & (UINT32_C(1) << i)) {
++                result[i] =
++                    builder_->createCompositeExtract(sample_result_unsigned, type_float_, i);
++              }
++            }
++          }
++        } else {
+           uint32_t result_remaining_components = used_result_nonzero_components;
+           uint32_t result_component_index;
+           while (rex::bit_scan_forward(result_remaining_components, &result_component_index)) {
+@@ -2030,10 +2094,23 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+         }
+ 
+         // Apply the exponent bias from the bits 13:18 of the fetch constant
+-        // word 4.
++        // word 3.
++        if (!plain_texture) {
++        id_vector_temp_.clear();
++        id_vector_temp_.push_back(const_int_0_);
++        id_vector_temp_.push_back(
++            builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) >> 2)));
++        id_vector_temp_.push_back(
++            builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) & 3)));
++        spv::Id fetch_constant_word_3_signed = builder_->createUnaryOp(
++            spv::OpBitcast, type_int_,
++            builder_->createLoad(
++                builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
++                                            id_vector_temp_),
++                spv::NoPrecision));
+         spv::Id result_exponent_bias = builder_->createBinBuiltinCall(
+             type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1_,
+-            builder_->createTriOp(spv::OpBitFieldSExtract, type_int_, fetch_constant_word_4_signed,
++            builder_->createTriOp(spv::OpBitFieldSExtract, type_int_, fetch_constant_word_3_signed,
+                                   builder_->makeUintConstant(13), builder_->makeUintConstant(6)));
+         {
+           uint32_t result_remaining_components = used_result_nonzero_components;
+@@ -2044,6 +2121,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+                 spv::OpFMul, type_float_, result[result_component_index], result_exponent_bias);
+           }
+         }
++        }
+       }
+     }
+   }
+@@ -2184,6 +2262,27 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
+                                           spv::Id is_any_signed, spv::Id& result_unsigned_out,
+                                           spv::Id& result_signed_out, spv::Id lerp_factor,
+                                           spv::Id lerp_first_unsigned, spv::Id lerp_first_signed) {
++  if (is_any_unsigned == spv::NoResult) {
++    // Plain texture - the unsigned view alone, unconditionally.
++    texture_parameters.sampler = builder_->createBinOp(
++        spv::OpSampledImage, builder_->makeSampledImageType(builder_->getTypeId(image_unsigned)),
++        image_unsigned, sampler);
++    spv::Id result =
++        builder_->createTextureCall(spv::NoPrecision, type_float4_, false, false, false, false,
++                                    false, texture_parameters, image_operands_mask);
++    if (lerp_factor != spv::NoResult && lerp_first_unsigned != spv::NoResult) {
++      result = builder_->createNoContractionBinOp(
++          spv::OpFAdd, type_float4_, result,
++          builder_->createNoContractionBinOp(
++              spv::OpVectorTimesScalar, type_float4_,
++              builder_->createNoContractionBinOp(spv::OpFSub, type_float4_, result,
++                                                 lerp_first_unsigned),
++              lerp_factor));
++    }
++    result_unsigned_out = result;
++    result_signed_out = const_float4_0_;
++    return;
++  }
+   for (uint32_t i = 0; i < 2; ++i) {
+     SpirvBuilder::IfBuilder sign_if(i ? is_any_signed : is_any_unsigned,
+                                     spv::SelectionControlDontFlattenMask, *builder_);
 diff --git a/src/graphics/pipeline/shader/spirv_translator_rb.cpp b/src/graphics/pipeline/shader/spirv_translator_rb.cpp
 index 765c141..a57a264 100644
 --- a/src/graphics/pipeline/shader/spirv_translator_rb.cpp
@@ -3718,11 +4692,178 @@ index d49e9c3..cfa2a25 100644
          } else {
            // 32-bit indices - may need to pre-swap and pre-mask also if the host
            // doesn't support full 32-bit vertex indices.
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index ec0df7c..e9af785 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -461,11 +461,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+   COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count",
+                     uint32_t(upload_ranges_.size()));
+ 
+-  if (upload_ranges_.empty()) {
+-    return true;
+-  }
+-
+-  return UploadRanges(upload_ranges_);
++  const bool uploaded = upload_ranges_.empty() || UploadRanges(upload_ranges_);
++  RangesRequested(merged_ranges);
++  return uploaded;
+ }
+ 
+ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 001f36b..702854d 100644
+index 001f36b..f8eb1ef 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
-@@ -930,10 +930,16 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -41,6 +41,7 @@
+ #include <rex/graphics/xenos.h>
+ #include <rex/kernel/xboxkrnl/video.h>
+ #include <rex/types.h>
++#include <rex/hash.h>
+ #include <rex/memory/utils.h>
+ #include <rex/ui/flags.h>
+ #include <rex/ui/vulkan/presenter.h>
+@@ -51,6 +52,75 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+                     "Read render-to-texture results on the CPU")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_BOOL(vulkan_reuse_descriptor_sets, true, "GPU/Vulkan",
++                    "Reuse the texture descriptor sets already written for a submission when a "
++                    "draw has the same textures")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_BOOL(vulkan_join_draws, true, "GPU/Vulkan",
++                    "Draw consecutive draws that are different only in the vertex buffer address "
++                    "with the same constants, and as one draw if the vertices are adjacent")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_BOOL(vulkan_constants_dynamic_offsets, true, "GPU/Vulkan",
++                    "Bind guest constants with dynamic offsets rather than a new descriptor set "
++                    "for each draw")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
++#if defined(__ANDROID__)
++#define REX_GPU_FRAME_STATS 1
++#include <ctime>
++#include "gpu_probe.h"
++REXCVAR_DEFINE_BOOL(gpu_frame_probe, false, "GPU",
++                    "Log what one frame in every three seconds is made of (diagnostics)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_INT32(gpu_experiment, 0, "GPU",
++                     "Diagnostics, spoils the picture. 1 = almost no pixels, 2 = no terrain, 3 = no "
++                     "compute work")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++namespace {
++// Where the frame time goes, logged every 10 s: only the GPU command thread
++// touches this.
++struct FrameStats {
++  uint32_t frames = 0;
++  double wall_start = 0, cpu_start = 0;
++  double fence_wait = 0, longest = 0, last = 0;
++  static double Clock(clockid_t id) {
++    timespec t{};
++    clock_gettime(id, &t);
++    return double(t.tv_sec) + double(t.tv_nsec) * 1e-9;
++  }
++  void Frame() {
++    const double now = Clock(CLOCK_MONOTONIC);
++    if (last) {
++      longest = std::max(longest, now - last);
++    }
++    last = now;
++    if (!wall_start) {
++      wall_start = now;
++      cpu_start = Clock(CLOCK_THREAD_CPUTIME_ID);
++      return;
++    }
++    ++frames;
++    const double wall = now - wall_start;
++    if (wall < 10.0) {
++      return;
++    }
++    const double cpu = Clock(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
++    REXGPU_INFO(
++        "speed: {:.1f} fps, frame {:.1f} ms, GPU thread CPU {:.1f} ms, waiting for GPU {:.1f} ms, "
++        "longest frame {:.0f} ms, process CPU {:.0f}%",
++        frames / wall, wall * 1000 / frames, cpu * 1000 / frames, fence_wait * 1000 / frames,
++        longest * 1000, (Clock(CLOCK_PROCESS_CPUTIME_ID) - process_start) * 100 / wall);
++    frames = 0;
++    wall_start = now;
++    cpu_start = Clock(CLOCK_THREAD_CPUTIME_ID);
++    process_start = Clock(CLOCK_PROCESS_CPUTIME_ID);
++    fence_wait = longest = 0;
++  }
++  double process_start = Clock(CLOCK_PROCESS_CPUTIME_ID);
++} frame_stats;
++}  // namespace
++#endif
++
+ REXCVAR_DEFINE_BOOL(vulkan_readback_memexport, false, "GPU/Vulkan",
+                     "Read data written by memory export in shaders on the CPU")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -64,7 +134,14 @@ REXCVAR_DEFINE_BOOL(vulkan_submit_on_primary_buffer_end, true, "GPU/Vulkan",
+                     "Submit command buffer when PM4 primary buffer ends")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+-REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
++#if defined(__ANDROID__)
++// Arm's Mali drivers (seen on r40, Mali-G57) lose random frames - black flashes -
++// with dynamic rendering. Render passes draw the same frames correctly.
++constexpr bool kDynamicRenderingDefault = false;
++#else
++constexpr bool kDynamicRenderingDefault = true;
++#endif
++REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, kDynamicRenderingDefault, "GPU/Vulkan",
+                     "Use VK_KHR_dynamic_rendering for Vulkan GPU emulation when supported by the "
+                     "device (falls back to render passes otherwise)")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -567,6 +644,10 @@ const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeUniformBuf
+     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+     SpirvShaderTranslator::kConstantBufferCount* kLinkedTypeDescriptorPoolSetCount};
+ 
++const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeConstants = {
++    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
++    SpirvShaderTranslator::kConstantBufferCount * 1024};
++
+ const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeStorageBuffer = {
+     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kLinkedTypeDescriptorPoolSetCount};
+ 
+@@ -584,6 +665,10 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_sy
+           static_cast<const ui::vulkan::VulkanProvider*>(graphics_system->provider())
+               ->vulkan_device(),
+           &kDescriptorPoolSizeUniformBuffer, 1, kLinkedTypeDescriptorPoolSetCount),
++      transient_descriptor_allocator_constants_(
++          static_cast<const ui::vulkan::VulkanProvider*>(graphics_system->provider())
++              ->vulkan_device(),
++          &kDescriptorPoolSizeConstants, 1, 1024),
+       transient_descriptor_allocator_storage_buffer_(
+           static_cast<const ui::vulkan::VulkanProvider*>(graphics_system->provider())
+               ->vulkan_device(),
+@@ -823,12 +908,15 @@ bool VulkanCommandProcessor::SetupContext() {
+     return false;
+   }
+   // Guest draw constants.
++  constants_dynamic_offsets_ = REXCVAR_GET(vulkan_constants_dynamic_offsets);
+   VkDescriptorSetLayoutBinding
+       descriptor_set_layout_bindings_constants[SpirvShaderTranslator::kConstantBufferCount] = {};
+   for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
+     VkDescriptorSetLayoutBinding& constants_binding = descriptor_set_layout_bindings_constants[i];
+     constants_binding.binding = i;
+-    constants_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++    constants_binding.descriptorType = constants_dynamic_offsets_
++                                           ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
++                                           : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+     constants_binding.descriptorCount = 1;
+     constants_binding.pImmutableSamplers = nullptr;
+   }
+@@ -908,6 +996,8 @@ bool VulkanCommandProcessor::SetupContext() {
+       SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
+           device_properties.maxStorageBufferRange);
+   uint32_t shared_memory_binding_count = UINT32_C(1) << shared_memory_binding_count_log2;
++  const uint32_t shared_memory_descriptor_count =
++      SpirvShaderTranslator::GetSharedMemoryStorageBufferCount(shared_memory_binding_count_log2);
+ 
+   uint32_t draw_resolution_scale_x, draw_resolution_scale_y;
+   bool draw_resolution_scale_not_clamped =
+@@ -930,10 +1020,16 @@ bool VulkanCommandProcessor::SetupContext() {
      return false;
    }
    if (!device_properties.vertexPipelineStoresAndAtomics) {
@@ -3743,7 +4884,281 @@ index 001f36b..702854d 100644
    }
    if (!device_properties.geometryShader) {
      if (REXCVAR_GET(vulkan_require_geometry_shader)) {
-@@ -3632,12 +3638,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -976,7 +1072,7 @@ bool VulkanCommandProcessor::SetupContext() {
+   shared_memory_and_edram_descriptor_set_layout_bindings[0].descriptorType =
+       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   shared_memory_and_edram_descriptor_set_layout_bindings[0].descriptorCount =
+-      shared_memory_binding_count;
++      shared_memory_descriptor_count;
+   shared_memory_and_edram_descriptor_set_layout_bindings[0].stageFlags = guest_shader_stages;
+   shared_memory_and_edram_descriptor_set_layout_bindings[0].pImmutableSamplers = nullptr;
+   VkDescriptorSetLayoutCreateInfo shared_memory_and_edram_descriptor_set_layout_create_info;
+@@ -1028,7 +1124,7 @@ bool VulkanCommandProcessor::SetupContext() {
+   VkDescriptorPoolSize descriptor_pool_sizes[1];
+   descriptor_pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   descriptor_pool_sizes[0].descriptorCount =
+-      shared_memory_binding_count + uint32_t(edram_fragment_shader_interlock);
++      shared_memory_descriptor_count + uint32_t(edram_fragment_shader_interlock);
+   VkDescriptorPoolCreateInfo descriptor_pool_create_info;
+   descriptor_pool_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+   descriptor_pool_create_info.pNext = nullptr;
+@@ -1067,6 +1163,13 @@ bool VulkanCommandProcessor::SetupContext() {
+     shared_memory_descriptor_buffer_info.offset = shared_memory_binding_range * i;
+     shared_memory_descriptor_buffer_info.range = shared_memory_binding_range;
+   }
++  if (shared_memory_descriptor_count > shared_memory_binding_count) {
++    // The middle (see GetSharedMemoryStorageBufferCount).
++    VkDescriptorBufferInfo& middle = shared_memory_descriptor_buffers_info[2];
++    middle.buffer = shared_memory_->buffer();
++    middle.offset = SharedMemory::kBufferSize / 4;
++    middle.range = SharedMemory::kBufferSize / 2;
++  }
+   VkWriteDescriptorSet write_descriptor_sets[2];
+   VkWriteDescriptorSet& write_descriptor_set_shared_memory = write_descriptor_sets[0];
+   write_descriptor_set_shared_memory.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+@@ -1074,7 +1177,7 @@ bool VulkanCommandProcessor::SetupContext() {
+   write_descriptor_set_shared_memory.dstSet = shared_memory_and_edram_descriptor_set_;
+   write_descriptor_set_shared_memory.dstBinding = 0;
+   write_descriptor_set_shared_memory.dstArrayElement = 0;
+-  write_descriptor_set_shared_memory.descriptorCount = shared_memory_binding_count;
++  write_descriptor_set_shared_memory.descriptorCount = shared_memory_descriptor_count;
+   write_descriptor_set_shared_memory.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   write_descriptor_set_shared_memory.pImageInfo = nullptr;
+   write_descriptor_set_shared_memory.pBufferInfo = shared_memory_descriptor_buffers_info;
+@@ -2272,6 +2375,10 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                        uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
++#if REX_GPU_FRAME_STATS
++  frame_stats.Frame();
++  gpu_probe.Swap(REXCVAR_GET(gpu_frame_probe), uint32_t(REXCVAR_GET(gpu_experiment)));
++#endif
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -3055,12 +3162,14 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass) {
+   assert_true(submission_open_);
+   SplitPendingBarrier();
+   if (pending_barriers_.empty()) {
+-    if (force_end_render_pass) {
++    if (force_end_render_pass && !recording_before_pass_) {
+       EndRenderPass();
+     }
+     return false;
+   }
+-  EndRenderPass();
++  if (!recording_before_pass_) {
++    EndRenderPass();
++  }
+   for (auto it = pending_barriers_.cbegin(); it != pending_barriers_.cend(); ++it) {
+     auto it_next = std::next(it);
+     bool is_last = it_next == pending_barriers_.cend();
+@@ -3253,6 +3362,25 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+   in_render_pass_ = true;
+ }
+ 
++bool VulkanCommandProcessor::BeginRecordingBeforePass() {
++  if (recording_before_pass_ || !IsInRenderPass()) {
++    return false;
++  }
++  SplitPendingBarrier();
++  if (!pending_barriers_.empty() || !deferred_command_buffer_.BeginHoist()) {
++    return false;
++  }
++  recording_before_pass_ = true;
++  return true;
++}
++
++void VulkanCommandProcessor::EndRecordingBeforePass() {
++  assert_true(recording_before_pass_);
++  SubmitBarriers(false);
++  recording_before_pass_ = false;
++  deferred_command_buffer_.EndHoist();
++}
++
+ void VulkanCommandProcessor::EndRenderPass() {
+   assert_true(submission_open_);
+   if (!in_render_pass_) {
+@@ -3266,6 +3394,9 @@ void VulkanCommandProcessor::EndRenderPass() {
+   current_render_pass_ = VK_NULL_HANDLE;
+   current_framebuffer_ = nullptr;
+   in_render_pass_ = false;
++#if defined(__ANDROID__)
++  shared_memory_->RenderPassEnded();
++#endif
+ }
+ 
+ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
+@@ -3587,6 +3718,168 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
+   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+ }
+ 
++#if defined(__ANDROID__)
++bool VulkanCommandProcessor::ClearWithout4xMsaa(xenos::PrimitiveType prim_type,
++                                                    uint32_t index_count,
++                                                    const Shader& vertex_shader,
++                                                    const Shader* pixel_shader,
++                                                    reg::RB_DEPTHCONTROL normalized_depth_control) {
++  // The Direct3D 9 clear shader: passes the position through.
++  constexpr uint64_t kClearVertexShader = 0x1E6883FCCDE1F688;
++  // Passes the color through, to the first render target.
++  constexpr uint64_t kClearPixelShader = 0xA4A965C189287B99;
++  auto reject = [&](int reason) {
++#if REX_GPU_FRAME_STATS
++    if (gpu_probe.sampling && reason > 1) {
++      REXGPU_INFO("clear with 4x MSAA kept: reason {} (mode {:08X}, window offset {:08X}, poly offset "
++                  "{} {})",
++                  reason, (*register_file_)[XE_GPU_REG_PA_SU_SC_MODE_CNTL],
++                  (*register_file_)[XE_GPU_REG_PA_SC_WINDOW_OFFSET],
++                  register_file_->Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE),
++                  register_file_->Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET));
++    }
++#endif
++    return false;
++  };
++  if (prim_type != xenos::PrimitiveType::kRectangleList || index_count != 3 ||
++      vertex_shader.ucode_data_hash() != kClearVertexShader ||
++      (pixel_shader && pixel_shader->ucode_data_hash() != kClearPixelShader)) {
++    return reject(1);
++  }
++  if (!normalized_depth_control.z_enable || !normalized_depth_control.z_write_enable ||
++      normalized_depth_control.zfunc != xenos::CompareFunction::kAlways) {
++    return reject(2);
++  }
++  const RegisterFile& regs = *register_file_;
++  // Stencil: not touched, or all replaced with 0.
++  const bool clear_stencil = normalized_depth_control.stencil_enable;
++  if (clear_stencil &&
++      (normalized_depth_control.backface_enable ||
++       normalized_depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
++       normalized_depth_control.stencilzpass != xenos::StencilOp::kReplace ||
++       (regs[XE_GPU_REG_RB_STENCILREFMASK] & 0x00FF00FF) != 0x00FF0000)) {
++    return reject(12);
++  }
++  // Color: 8_8_8_8, all written, no blending or alpha test.
++  const auto color_info = regs.Get<reg::RB_COLOR_INFO>();
++  const auto color_control = regs.Get<reg::RB_COLORCONTROL>();
++  const uint32_t color_mask =
++      pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
++                   : 0;
++  if (pixel_shader &&
++      (color_mask != 0b1111 || color_control.alpha_test_enable ||
++       color_control.alpha_to_mask_enable || color_info.color_exp_bias ||
++       color_info.color_format != xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
++       (regs[XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFF1FFF) != 0x00010001)) {
++    return reject(13);
++  }
++  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
++  const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
++  const auto mode_control = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
++  // Only the XY in pixels, no viewport transform.
++  if (surface_info.msaa_samples != xenos::MsaaSamples::k4X ||
++      regs[XE_GPU_REG_PA_CL_VTE_CNTL] != 0x300 ||
++      (mode_control.vtx_window_offset_enable && regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET]) ||
++      ((mode_control.poly_offset_front_enable || mode_control.poly_offset_para_enable) &&
++       (regs.Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE) != 0.0f ||
++        regs.Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET) != 0.0f)) ||
++      render_target_cache_->draw_resolution_scale_x() != 1 ||
++      render_target_cache_->draw_resolution_scale_y() != 1) {
++    return reject(3);
++  }
++  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
++    return reject(4);
++  }
++  const uint32_t pitch_tiles =
++      (surface_info.surface_pitch * 2 + (xenos::kEdramTileWidthSamples - 1)) /
++      xenos::kEdramTileWidthSamples;
++  if (depth_info.depth_format != xenos::DepthRenderTargetFormat::kD24S8) {
++    return reject(5);
++  }
++  // The rectangle.
++  const auto& bindings = vertex_shader.vertex_bindings();
++  if (bindings.empty() || bindings[0].stride_words != 7) {
++    return reject(6);
++  }
++  const auto fetch = regs.GetVertexFetch(bindings[0].fetch_constant);
++  if (fetch.size < 21 || fetch.endian != xenos::Endian::k8in32) {
++    return reject(7);
++  }
++  const uint8_t* data = memory_->TranslatePhysical(fetch.address << 2);
++  float v[3][7];
++  for (uint32_t i = 0; i < 3; ++i) {
++    for (uint32_t j = 0; j < 7; ++j) {
++      v[i][j] = memory::load_and_swap<float>(data + (i * 7 + j) * 4);
++    }
++  }
++  // Top left, top right, bottom right, from the corner, whole pixels.
++  if (v[0][0] != -0.5f || v[0][1] != -0.5f || v[1][1] != v[0][1] || v[2][0] != v[1][0] ||
++      v[1][2] != v[0][2] || v[2][2] != v[0][2] || !(v[0][2] >= 0.0f && v[0][2] <= 1.0f)) {
++    return reject(8);
++  }
++  const float width = v[2][0] + 0.5f, height = v[2][1] + 0.5f;
++  if (!(width >= 1.0f && width <= 4096.0f && height >= 1.0f && height <= 4096.0f) ||
++      width != std::floor(width) || height != std::floor(height)) {
++    return reject(9);
++  }
++  const auto scissor_tl = regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
++  const auto scissor_br = regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
++  if (scissor_tl.tl_x || scissor_tl.tl_y || scissor_br.br_x < width || scissor_br.br_y < height) {
++    return reject(10);
++  }
++  if (pixel_shader && (std::memcmp(&v[0][3], &v[1][3], sizeof(float) * 4) ||
++                       std::memcmp(&v[0][3], &v[2][3], sizeof(float) * 4))) {
++    return reject(14);
++  }
++  // 2x2 samples are 2x2 pixels at 1x MSAA.
++  const uint32_t tile_rows = (uint32_t(height) * 2 + (xenos::kEdramTileHeightSamples - 1)) /
++                             xenos::kEdramTileHeightSamples;
++  auto up_to_date = [&]() {
++    return render_target_cache_->Is1xUpToDate(true, depth_info.depth_base, pitch_tiles,
++                                              uint32_t(depth_info.depth_format), tile_rows) &&
++           (!pixel_shader || render_target_cache_->Is1xUpToDate(
++                                 false, color_info.color_base, pitch_tiles,
++                                 uint32_t(color_info.color_format), tile_rows));
++  };
++  if (tile_rows * pitch_tiles > xenos::kEdramTileCount || !up_to_date()) {
++    return reject(11);
++  }
++  if (!BeginSubmission(true)) {
++    return reject(15);
++  }
++  // Bind the 1x MSAA images.
++  auto surface_info_1x = surface_info;
++  surface_info_1x.surface_pitch = surface_info.surface_pitch * 2;
++  surface_info_1x.msaa_samples = xenos::MsaaSamples::k1X;
++  uint32_t& surface_info_register = (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO];
++  surface_info_register = surface_info_1x.value;
++  const bool bound = render_target_cache_->Update(true, normalized_depth_control, color_mask,
++                                                  vertex_shader);
++  surface_info_register = surface_info.value;
++  if (!bound || !up_to_date()) {
++    return reject(16);
++  }
++  const auto* framebuffer = render_target_cache_->last_update_framebuffer();
++  VkClearRect rect;
++  rect.rect.offset = {0, 0};
++  rect.rect.extent.width = std::min(uint32_t(width) * 2, framebuffer->host_extent.width);
++  rect.rect.extent.height = std::min(uint32_t(height) * 2, framebuffer->host_extent.height);
++  rect.baseArrayLayer = 0;
++  rect.layerCount = 1;
++  SubmitBarriersAndEnterRenderTargetCacheRenderPass(render_target_cache_->last_update_render_pass(),
++                                                    framebuffer);
++  VkClearAttachment attachments[2] = {};
++  attachments[0].aspectMask =
++      VK_IMAGE_ASPECT_DEPTH_BIT | (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
++  attachments[0].clearValue.depthStencil.depth = v[0][2];
++  attachments[1].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++  attachments[1].colorAttachment = 0;
++  std::memcpy(attachments[1].clearValue.color.float32, &v[0][3], sizeof(float) * 4);
++  deferred_command_buffer_.CmdVkClearAttachments(pixel_shader ? 2 : 1, attachments, 1, &rect);
++  return true;
++}
++#endif
++
+ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                        IndexBufferInfo* index_buffer_info,
+                                        bool major_mode_explicit) {
+@@ -3632,12 +3925,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    bool memexport_used_vertex = vertex_shader->memexport_eM_written() != 0;
    if (memexport_used_vertex) {
      if (!device_properties.vertexPipelineStoresAndAtomics) {
@@ -3765,7 +5180,68 @@ index 001f36b..702854d 100644
    }
  
    // Pixel shader analysis.
-@@ -3986,10 +3996,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -3681,6 +3978,40 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   }
+   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
+ 
++#if defined(__ANDROID__)
++  if (ClearWithout4xMsaa(prim_type, index_count, *vertex_shader, pixel_shader,
++                         normalized_depth_control)) {
++    return true;
++  }
++#endif
++
++#if REX_GPU_FRAME_STATS
++  if (gpu_probe.sampling && prim_type == xenos::PrimitiveType::kRectangleList) {
++    std::string text = fmt::format(
++        "rect: count {} VS {:016X} PS {:016X} surface {:08X} depth {:08X} color {:08X} colormask "
++        "{:X} depthcontrol {:08X} stencilref {:08X} scissor {:08X} {:08X} vte {:08X} vport",
++        index_count, vertex_shader->ucode_data_hash(),
++        pixel_shader ? pixel_shader->ucode_data_hash() : 0, regs[XE_GPU_REG_RB_SURFACE_INFO],
++        regs[XE_GPU_REG_RB_DEPTH_INFO], regs[XE_GPU_REG_RB_COLOR_INFO],
++        regs[XE_GPU_REG_RB_COLOR_MASK], normalized_depth_control.value,
++        regs[XE_GPU_REG_RB_STENCILREFMASK], regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL],
++        regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR], regs[XE_GPU_REG_PA_CL_VTE_CNTL]);
++    for (uint32_t k = 0; k < 6; ++k) {
++      text += fmt::format(" {}", regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE + k));
++    }
++    for (const auto& binding : vertex_shader->vertex_bindings()) {
++      const auto fetch = regs.GetVertexFetch(binding.fetch_constant);
++      text += fmt::format(" | vf{} stride {} size {}:", binding.fetch_constant,
++                          binding.stride_words, uint32_t(fetch.size));
++      const uint8_t* data = memory_->TranslatePhysical(fetch.address << 2);
++      for (uint32_t k = 0; k < std::min(uint32_t(fetch.size), 24u); ++k) {
++        text += fmt::format(" {}", memory::load_and_swap<float>(data + k * 4));
++      }
++    }
++    REXGPU_INFO("{}", text);
++  }
++#endif
++
+   uint32_t ps_param_gen_pos = UINT32_MAX;
+   uint32_t interpolator_mask =
+       pixel_shader ? (vertex_shader->writes_interpolators() &
+@@ -3894,6 +4225,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+         descriptor_sets_kept = std::min(
+             descriptor_sets_kept, uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
+       }
++      current_graphics_descriptor_sets_bound_up_to_date_ &=
++          (UINT32_C(1) << descriptor_sets_kept) - 1;
+     } else {
+       // No or unknown pipeline layout previously bound - all bindings are in an
+       // indeterminate state.
+@@ -3971,6 +4304,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+                              shader_32bit_index_dma, 0, viewport_info, used_texture_mask,
+                              normalized_depth_control, normalized_color_mask);
+ 
++  // Before writing the constants, as they may stay the same for the new vertex
++  // buffer.
++  const uint32_t vertex_offset = RebaseVertexFetch(*vertex_shader, primitive_processing_result);
++
+   // Update uniform buffers and descriptor sets after binding the pipeline with
+   // the new layout.
+   if (!UpdateBindings(vertex_shader, pixel_shader)) {
+@@ -3986,10 +4323,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
        vfetch_bits_remaining &= ~(uint32_t(1) << j);
        uint32_t vfetch_index = i * 32 + j;
        uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
@@ -3788,7 +5264,7 @@ index 001f36b..702854d 100644
        switch (vfetch_constant.type) {
          case xenos::FetchConstantType::kVertex:
            break;
-@@ -4009,11 +4028,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4009,11 +4355,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
                        vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
            return false;
        }
@@ -3807,7 +5283,39 @@ index 001f36b..702854d 100644
        if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
          REXGPU_ERROR(
              "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
-@@ -4391,7 +4413,8 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -4119,7 +4468,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   if (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+       shader_32bit_index_dma) {
+-    deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
++    deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1,
++                                       vertex_offset, 0);
+   } else {
+     std::pair<VkBuffer, VkDeviceSize> index_buffer;
+     switch (primitive_processing_result.index_buffer_type) {
+@@ -4150,9 +4500,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+         primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
+             ? VK_INDEX_TYPE_UINT16
+             : VK_INDEX_TYPE_UINT32);
+-    deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
+-                                              0, 0, 0);
++    // The index buffer for quads only repeats itself with the next vertices.
++    if (!vertex_offset ||
++        primitive_processing_result.guest_primitive_type != xenos::PrimitiveType::kQuadList ||
++        primitive_processing_result.host_primitive_type != xenos::PrimitiveType::kTriangleList ||
++        !deferred_command_buffer_.ExtendLastQuadDraw(
++            primitive_processing_result.host_draw_vertex_count, int32_t(vertex_offset))) {
++      deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count,
++                                                1, 0, int32_t(vertex_offset), 0);
++    }
+   }
++#if defined(__ANDROID__)
++  shared_memory_->DrawRecorded();
++#endif
+ 
+   // Invalidate textures in memexported memory and watch for changes.
+   if (!memexport_ranges_.empty()) {
+@@ -4391,7 +4751,8 @@ bool VulkanCommandProcessor::IssueCopy() {
    }
  
    ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
@@ -3817,7 +5325,7 @@ index 001f36b..702854d 100644
      uint32_t written_address, written_length;
      return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
                                           written_address, written_length);
-@@ -4420,6 +4443,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -4420,6 +4781,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
    }
  
    ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
@@ -3829,11 +5337,881 @@ index 001f36b..702854d 100644
    if (readback_mode == ReadbackResolveMode::kDisabled) {
      return true;
    }
+@@ -4970,9 +5336,15 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+     // defined by vkQueueSubmit additionally include in the first
+     // synchronization scope all commands that occur earlier in submission
+     // order."
++#if REX_GPU_FRAME_STATS
++    const double wait_start = FrameStats::Clock(CLOCK_MONOTONIC);
++#endif
+     VkResult wait_result =
+         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
+                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
++#if REX_GPU_FRAME_STATS
++    frame_stats.fence_wait += FrameStats::Clock(CLOCK_MONOTONIC) - wait_start;
++#endif
+     if (wait_result == VK_SUCCESS) {
+       fences_awaited += await_submission - submission_completed_;
+     } else {
+@@ -5156,6 +5528,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     current_external_compute_pipeline_ = VK_NULL_HANDLE;
+     current_guest_graphics_pipeline_layout_ = nullptr;
+     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
++    submission_descriptor_sets_.clear();
+ 
+     primitive_processor_->BeginSubmission();
+ 
+@@ -5171,6 +5544,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
+     std::memset(current_graphics_descriptor_sets_, 0, sizeof(current_graphics_descriptor_sets_));
+     current_constant_buffers_up_to_date_ = 0;
++    fetch_constants_are_rebased_ = fetch_constants_rebased_written_ = false;
+     current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
+         shared_memory_and_edram_descriptor_set_;
+     current_graphics_descriptor_set_values_up_to_date_ =
+@@ -5429,6 +5803,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       }
+       return false;
+     }
++#if REX_GPU_FRAME_STATS
++    if (gpu_probe.sampling) {
++      gpu_probe.Submitted(vulkan_device);
++    }
++#endif
+     uint64_t submission_current = GetCurrentSubmission();
+     current_submission_wait_stage_masks_.clear();
+     for (VkSemaphore semaphore : current_submission_wait_semaphores_) {
+@@ -5489,6 +5868,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+ }
+ 
+ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
++  submission_descriptor_sets_.clear();
++  transient_descriptor_allocator_constants_.Reset();
+   texture_transient_descriptor_sets_free_.clear();
+   texture_transient_descriptor_sets_used_.clear();
+   transient_descriptor_allocator_textures_.Reset();
+@@ -6359,6 +6740,146 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+   }
+ }
+ 
++// Whether the vertex index is only used by the shader to fetch the vertex, so
++// that a different index with a different base address gives the same result.
++static bool IsVertexIndexOnlyForFetch(const Shader& shader) {
++  const auto& bindings = shader.vertex_bindings();
++  if (bindings.size() != 1 || !bindings[0].stride_words) {
++    return false;
++  }
++  const std::string& code = shader.ucode_disassembly();
++  // Calls back for each mention of r0, with the swizzle or the write mask.
++  const auto for_each_r0 = [](std::string_view text, auto callback) {
++    for (size_t at = 0; (at = text.find("r0", at)) != std::string_view::npos; at += 2) {
++      const auto is_name = [](char c) { return std::isalnum(uint8_t(c)) || c == '_'; };
++      if ((at && is_name(text[at - 1])) || (at + 2 < text.size() && is_name(text[at + 2]))) {
++        continue;
++      }
++      std::string_view components;
++      if (at + 2 < text.size() && text[at + 2] == '.') {
++        size_t end = at + 3;
++        while (end < text.size() && is_name(text[end])) {
++          ++end;
++        }
++        components = text.substr(at + 3, end - at - 3);
++      }
++      callback(at, components);
++    }
++  };
++  bool fetched = false, overwritten = false;
++  for (size_t line_start = 0; line_start < code.size();) {
++    size_t line_end = std::min(code.find('\n', line_start), code.size());
++    std::string_view line(code.data() + line_start, line_end - line_start);
++    line_start = line_end + 1;
++    if (const size_t comment_end = line.find("*/"); comment_end != std::string_view::npos) {
++      line.remove_prefix(comment_end + 2);
++    }
++    if (overwritten) {
++      // The scalar operation issued together with the vector one still gets the
++      // old value.
++      const size_t first = line.find_first_not_of(' ');
++      if (first == std::string_view::npos || line[first] != '+') {
++        return true;
++      }
++    }
++    if (line.find("(p0)") != std::string_view::npos ||
++        line.find("(!p0)") != std::string_view::npos || line.find("[aL") != std::string_view::npos ||
++        line.find("[a0") != std::string_view::npos || line.find("r_abs[0]") != std::string_view::npos) {
++      return false;
++    }
++    const size_t destination_end = std::min(line.find(','), line.size());
++    bool reads = false, writes = false;
++    for_each_r0(line, [&](size_t at, std::string_view components) {
++      if (at < destination_end) {
++        writes |= components.empty() || components[0] != '_';
++      } else {
++        reads |= components.empty() || components.find('x') != std::string_view::npos;
++      }
++    });
++    if (reads) {
++      if (fetched || line.find("vfetch_full") == std::string_view::npos ||
++          line.find(", r0.x,") == std::string_view::npos) {
++        return false;
++      }
++      fetched = true;
++    }
++    if (writes) {
++      if (!fetched) {
++        return false;
++      }
++      overwritten = true;
++    }
++  }
++  return fetched;
++}
++
++uint32_t VulkanCommandProcessor::RebaseVertexFetch(
++    const VulkanShader& vertex_shader,
++    const PrimitiveProcessor::ProcessingResult& primitive_processing_result) {
++  constexpr uint32_t kFetchBit = UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch;
++  const RegisterFile& regs = *register_file_;
++  const auto not_rebased = [&]() -> uint32_t {
++    if (fetch_constants_are_rebased_) {
++      fetch_constants_are_rebased_ = fetch_constants_rebased_written_ = false;
++      current_constant_buffers_up_to_date_ &= ~kFetchBit;
++    }
++    return 0;
++  };
++  if (!REXCVAR_GET(vulkan_join_draws) ||
++      primitive_processing_result.host_vertex_shader_type !=
++          Shader::HostVertexShaderType::kVertex ||
++      (primitive_processing_result.index_buffer_type !=
++           PrimitiveProcessor::ProcessedIndexBufferType::kNone &&
++       primitive_processing_result.index_buffer_type !=
++           PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForAuto) ||
++      regs[XE_GPU_REG_VGT_MIN_VTX_INDX] || regs[XE_GPU_REG_VGT_INDX_OFFSET] ||
++      (regs[XE_GPU_REG_VGT_MAX_VTX_INDX] & xenos::kVertexIndexMask) != xenos::kVertexIndexMask) {
++    return not_rebased();
++  }
++  auto index_use_it = vertex_index_only_for_fetch_.find(vertex_shader.ucode_data_hash());
++  if (index_use_it == vertex_index_only_for_fetch_.end()) {
++    index_use_it = vertex_index_only_for_fetch_
++                       .emplace(vertex_shader.ucode_data_hash(),
++                                IsVertexIndexOnlyForFetch(vertex_shader))
++                       .first;
++  }
++  if (!index_use_it->second) {
++    return not_rebased();
++  }
++  const Shader::VertexBinding& binding = vertex_shader.vertex_bindings()[0];
++  // Two dwords per vertex fetch constant: the address (in dwords from bit 2) and
++  // the type, then the size and the endianness.
++  const uint32_t slot = binding.fetch_constant * 2;
++  const uint32_t stride_bytes = binding.stride_words * sizeof(uint32_t);
++  const uint32_t* const fetch = &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
++  const uint32_t address = fetch[slot];
++  constexpr uint32_t kFetchCount = uint32_t(sizeof(fetch_constants_rebased_) / sizeof(uint32_t));
++  // Vertex indices are converted to floats in the shader, and masked.
++  constexpr uint32_t kMaxOffset = UINT32_C(1) << 20;
++  // The part of the memory where the base is selects the binding in the shader.
++  constexpr uint32_t kSameBindingMask = ~((UINT32_C(1) << 27) - 1);
++  if (fetch_constants_are_rebased_ && fetch_constants_rebased_written_) {
++    const uint32_t base = fetch_constants_rebased_[slot];
++    if (address >= base && !((address ^ base) & (kSameBindingMask | 3)) &&
++        !((address - base) % stride_bytes) && (address - base) / stride_bytes <= kMaxOffset &&
++        !std::memcmp(fetch, fetch_constants_rebased_, sizeof(uint32_t) * slot) &&
++        !std::memcmp(fetch + slot + 1, fetch_constants_rebased_ + slot + 1,
++                     sizeof(uint32_t) * (kFetchCount - slot - 1))) {
++      current_constant_buffers_up_to_date_ |= kFetchBit;
++      return (address - base) / stride_bytes;
++    }
++  }
++  // A new base, with space before the vertices, as the next ones may be there.
++  const uint32_t vertices_before =
++      std::min((address & ~kSameBindingMask) / stride_bytes, kMaxOffset / 2);
++  std::memcpy(fetch_constants_rebased_, fetch, sizeof(fetch_constants_rebased_));
++  fetch_constants_rebased_[slot] = address - vertices_before * stride_bytes;
++  fetch_constants_are_rebased_ = true;
++  fetch_constants_rebased_written_ = false;
++  current_constant_buffers_up_to_date_ &= ~kFetchBit;
++  return vertices_before;
++}
++
+ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+                                             const VulkanShader* pixel_shader) {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+@@ -6532,7 +7053,13 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+         return false;
+       }
+       buffer_info.range = VkDeviceSize(kFetchConstantsSize);
+-      std::memcpy(mapping, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], kFetchConstantsSize);
++      static_assert(sizeof(fetch_constants_rebased_) == kFetchConstantsSize);
++      if (fetch_constants_are_rebased_) {
++        std::memcpy(mapping, fetch_constants_rebased_, kFetchConstantsSize);
++        fetch_constants_rebased_written_ = true;
++      } else {
++        std::memcpy(mapping, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], kFetchConstantsSize);
++      }
+       current_constant_buffers_up_to_date_ |= UINT32_C(1)
+                                               << SpirvShaderTranslator::kConstantBufferFetch;
+     }
+@@ -6559,7 +7086,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+     sampler_count_pixel = 0;
+     texture_count_pixel = 0;
+   }
+-  // TODO(Triang3l): Reuse texture and sampler bindings if not changed.
++  // What's in them is compared with the sets already written further below.
++  const bool reuse_sets = REXCVAR_GET(vulkan_reuse_descriptor_sets);
+   current_graphics_descriptor_set_values_up_to_date_ &=
+       ~((UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex) |
+         (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel));
+@@ -6567,7 +7095,16 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+   // Make sure new descriptor sets are bound to the command buffer.
+ 
+   current_graphics_descriptor_sets_bound_up_to_date_ &=
+-      current_graphics_descriptor_set_values_up_to_date_;
++      current_graphics_descriptor_set_values_up_to_date_ |
++      (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex) |
++      (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel);
++  // Makes a descriptor set current, to be bound if another one was.
++  auto set_current = [&](uint32_t index, VkDescriptorSet set) {
++    if (current_graphics_descriptor_sets_[index] != set) {
++      current_graphics_descriptor_sets_[index] = set;
++      current_graphics_descriptor_sets_bound_up_to_date_ &= ~(UINT32_C(1) << index);
++    }
++  };
+ 
+   // Fill the texture and sampler write image infos.
+ 
+@@ -6636,18 +7173,46 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+   assert_not_zero(current_graphics_descriptor_set_values_up_to_date_ &
+                   (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram));
+   // Constant buffers.
++  uint64_t constants_key = 0;
++  VkDescriptorSet constants_reused = VK_NULL_HANDLE;
++  std::array<VkDescriptorBufferInfo, SpirvShaderTranslator::kConstantBufferCount>
++      constants_infos_dynamic;
++  if (constants_dynamic_offsets_) {
++    for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
++      constants_infos_dynamic[i] = current_constant_buffer_infos_[i];
++      constants_infos_dynamic[i].offset = 0;
++    }
++    constants_key = XXH3_64bits_withSeed(constants_infos_dynamic.data(),
++                                         sizeof(constants_infos_dynamic), 1);
++    auto it = submission_descriptor_sets_.find(constants_key);
++    if (it != submission_descriptor_sets_.end()) {
++      constants_reused = it->second;
++    }
++  }
+   if (!(current_graphics_descriptor_set_values_up_to_date_ &
+-        (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants))) {
++        (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants)) &&
++      constants_reused != VK_NULL_HANDLE) {
++    // Only the offsets are different.
++    current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetConstants] =
++        constants_reused;
++    write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
++  } else if (!(current_graphics_descriptor_set_values_up_to_date_ &
++               (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants))) {
+     VkDescriptorSet constants_descriptor_set;
++    const VkDescriptorType constants_type = constants_dynamic_offsets_
++                                                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
++                                                : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+     if (!constants_transient_descriptors_free_.empty()) {
+       constants_descriptor_set = constants_transient_descriptors_free_.back();
+       constants_transient_descriptors_free_.pop_back();
+     } else {
+       VkDescriptorPoolSize constants_descriptor_count;
+-      constants_descriptor_count.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++      constants_descriptor_count.type = constants_type;
+       constants_descriptor_count.descriptorCount = SpirvShaderTranslator::kConstantBufferCount;
+-      constants_descriptor_set = transient_descriptor_allocator_uniform_buffer_.Allocate(
+-          descriptor_set_layout_constants_, &constants_descriptor_count, 1);
++      constants_descriptor_set =
++          (constants_dynamic_offsets_ ? transient_descriptor_allocator_constants_
++                                      : transient_descriptor_allocator_uniform_buffer_)
++              .Allocate(descriptor_set_layout_constants_, &constants_descriptor_count, 1);
+       if (constants_descriptor_set == VK_NULL_HANDLE) {
+         return false;
+       }
+@@ -6663,14 +7228,64 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+       write_constants.dstBinding = i;
+       write_constants.dstArrayElement = 0;
+       write_constants.descriptorCount = 1;
+-      write_constants.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++      write_constants.descriptorType = constants_type;
+       write_constants.pImageInfo = nullptr;
+-      write_constants.pBufferInfo = &current_constant_buffer_infos_[i];
++      write_constants.pBufferInfo = constants_dynamic_offsets_ ? &constants_infos_dynamic[i]
++                                                               : &current_constant_buffer_infos_[i];
+       write_constants.pTexelBufferView = nullptr;
+     }
+     write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
+     current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetConstants] =
+         constants_descriptor_set;
++    if (constants_dynamic_offsets_) {
++      submission_descriptor_sets_.emplace(constants_key, constants_descriptor_set);
++    }
++  }
++  // Textures and samplers: look for a set with the same ones.
++  auto find_textures = [&](VkDescriptorSetLayout layout, size_t offset, size_t count,
++                           uint64_t& key) -> VkDescriptorSet {
++    // Field by field, as there's padding in the structure.
++    uint64_t values[2 + 2 * 64];
++    if (!reuse_sets || count > 64) {
++      key = 0;
++      return VK_NULL_HANDLE;
++    }
++    size_t value_count = 0;
++    values[value_count++] = uint64_t(layout);
++    values[value_count++] = count;
++    for (size_t i = 0; i < count; ++i) {
++      const VkDescriptorImageInfo& info = descriptor_write_image_info_[offset + i];
++      values[value_count++] = uint64_t(info.sampler);
++      values[value_count++] = uint64_t(info.imageView);
++    }
++    key = XXH3_64bits_withSeed(values, sizeof(uint64_t) * value_count, 2);
++    auto it = submission_descriptor_sets_.find(key);
++    return it != submission_descriptor_sets_.end() ? it->second : VK_NULL_HANDLE;
++  };
++  uint64_t vertex_textures_key = 0, pixel_textures_key = 0;
++  if (write_vertex_textures) {
++    VkDescriptorSet reused = find_textures(
++        current_guest_graphics_pipeline_layout_->descriptor_set_layout_textures_vertex_ref(),
++        vertex_texture_image_info_offset, texture_count_vertex + sampler_count_vertex,
++        vertex_textures_key);
++    if (reused != VK_NULL_HANDLE) {
++      set_current(SpirvShaderTranslator::kDescriptorSetTexturesVertex, reused);
++      write_descriptor_set_bits |= UINT32_C(1)
++                                   << SpirvShaderTranslator::kDescriptorSetTexturesVertex;
++      write_vertex_textures = false;
++    }
++  }
++  if (write_pixel_textures) {
++    VkDescriptorSet reused = find_textures(
++        current_guest_graphics_pipeline_layout_->descriptor_set_layout_textures_pixel_ref(),
++        pixel_texture_image_info_offset, texture_count_pixel + sampler_count_pixel,
++        pixel_textures_key);
++    if (reused != VK_NULL_HANDLE) {
++      set_current(SpirvShaderTranslator::kDescriptorSetTexturesPixel, reused);
++      write_descriptor_set_bits |= UINT32_C(1)
++                                   << SpirvShaderTranslator::kDescriptorSetTexturesPixel;
++      write_pixel_textures = false;
++    }
+   }
+   // Vertex shader textures and samplers.
+   if (write_vertex_textures) {
+@@ -6686,8 +7301,12 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+     }
+     write_descriptor_set_count += texture_descriptor_set_write_count;
+     write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex;
+-    current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetTexturesVertex] =
+-        write_textures[0].dstSet;
++    set_current(SpirvShaderTranslator::kDescriptorSetTexturesVertex, write_textures[0].dstSet);
++    current_graphics_descriptor_sets_bound_up_to_date_ &=
++        ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex);
++    if (vertex_textures_key) {
++      submission_descriptor_sets_.emplace(vertex_textures_key, write_textures[0].dstSet);
++    }
+   }
+   // Pixel shader textures and samplers.
+   if (write_pixel_textures) {
+@@ -6703,8 +7322,12 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+     }
+     write_descriptor_set_count += texture_descriptor_set_write_count;
+     write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel;
+-    current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetTexturesPixel] =
+-        write_textures[0].dstSet;
++    set_current(SpirvShaderTranslator::kDescriptorSetTexturesPixel, write_textures[0].dstSet);
++    current_graphics_descriptor_sets_bound_up_to_date_ &=
++        ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel);
++    if (pixel_textures_key) {
++      submission_descriptor_sets_.emplace(pixel_textures_key, write_textures[0].dstSet);
++    }
+   }
+   // Write.
+   if (write_descriptor_set_count) {
+@@ -6729,11 +7352,22 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+   while (rex::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
+     uint32_t descriptor_set_mask_tzcnt =
+         rex::tzcnt(~(descriptor_sets_remaining | ((UINT32_C(1) << descriptor_set_index) - 1)));
++    uint32_t dynamic_offsets[SpirvShaderTranslator::kConstantBufferCount];
++    uint32_t dynamic_offset_count = 0;
++    if (constants_dynamic_offsets_ &&
++        descriptor_set_index <= SpirvShaderTranslator::kDescriptorSetConstants &&
++        descriptor_set_mask_tzcnt > SpirvShaderTranslator::kDescriptorSetConstants) {
++      dynamic_offset_count = SpirvShaderTranslator::kConstantBufferCount;
++      for (uint32_t i = 0; i < dynamic_offset_count; ++i) {
++        dynamic_offsets[i] = uint32_t(current_constant_buffer_infos_[i].offset);
++      }
++    }
+     deferred_command_buffer_.CmdVkBindDescriptorSets(
+         VK_PIPELINE_BIND_POINT_GRAPHICS,
+         current_guest_graphics_pipeline_layout_->GetPipelineLayout(), descriptor_set_index,
+         descriptor_set_mask_tzcnt - descriptor_set_index,
+-        current_graphics_descriptor_sets_ + descriptor_set_index, 0, nullptr);
++        current_graphics_descriptor_sets_ + descriptor_set_index, dynamic_offset_count,
++        dynamic_offsets);
+     if (descriptor_set_mask_tzcnt >= 32) {
+       break;
+     }
+diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
+index b49e033..5250ef8 100644
+--- a/src/graphics/vulkan/deferred_command_buffer.cpp
++++ b/src/graphics/vulkan/deferred_command_buffer.cpp
+@@ -9,19 +9,36 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
++#include <string>
+ 
+ #include <rex/assert.h>
++#include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/vulkan/command_processor.h>
+ #include <rex/graphics/vulkan/deferred_command_buffer.h>
+ #include <rex/math.h>
+ 
++#if defined(__ANDROID__)
++#include "gpu_probe.h"
++#define REX_PROBE(...) do { if (gpu_probe.sampling) { __VA_ARGS__; } } while (0)
++#define REX_PROBE_PASS gpu_probe.recording.back()
++#else
++#define REX_PROBE(...) do {} while (0)
++#endif
++
++REXCVAR_DEFINE_STRING(gpu_dump_commands, "", "GPU",
++                      "Diagnostics: append the commands of the next few submissions to this file")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ namespace rex::graphics::vulkan {
+ 
++
+ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
+                                              size_t initial_size)
+     : command_processor_(command_processor) {
+@@ -30,6 +47,105 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
+ 
+ void DeferredCommandBuffer::Reset() {
+   command_stream_.clear();
++  pass_begin_ = hoist_end_ = SIZE_MAX;
++  scissor_ = kUnknownScissor;
++  index_buffer_ = VK_NULL_HANDLE;
++  last_draw_end_ = 0;
++}
++
++void DeferredCommandBuffer::LimitPassArea() {
++  if (pass_begin_ == SIZE_MAX) {
++    return;
++  }
++  for (const auto& clear : pass_clears_) {
++    const uintmax_t* args_ptr = command_stream_.data() + clear.first;
++    const auto& args = *reinterpret_cast<const ArgsVkClearAttachments*>(args_ptr);
++    const auto* rects = reinterpret_cast<const VkClearRect*>(
++        reinterpret_cast<const uint8_t*>(args_ptr) + clear.second);
++    for (uint32_t i = 0; i < args.rect_count; ++i) {
++      ExtendPassArea(rects[i].rect);
++    }
++  }
++  VkRect2D& area = reinterpret_cast<ArgsVkBeginRenderPass*>(command_stream_.data() + pass_begin_ +
++                                                            kCommandHeaderSizeElements)
++                       ->render_area;
++  // Whole tiles, so the GPU doesn't need to preserve parts of them.
++  constexpr int64_t kAlign = 64;
++  const int64_t left = area.offset.x, top = area.offset.y;
++  const int64_t right = left + area.extent.width, bottom = top + area.extent.height;
++  const int64_t x0 = std::max(left, int64_t(pass_x0_) & ~(kAlign - 1));
++  const int64_t y0 = std::max(top, int64_t(pass_y0_) & ~(kAlign - 1));
++  const int64_t x1 = std::min(right, (pass_x1_ + kAlign - 1) & ~(kAlign - 1));
++  const int64_t y1 = std::min(bottom, (pass_y1_ + kAlign - 1) & ~(kAlign - 1));
++  if (x0 >= x1 || y0 >= y1) {
++    // Nothing is drawn, but the area can't be empty.
++    area.extent.width = uint32_t(std::min(right - left, kAlign));
++    area.extent.height = uint32_t(std::min(bottom - top, kAlign));
++    return;
++  }
++  area.offset = {int32_t(x0), int32_t(y0)};
++  area.extent = {uint32_t(x1 - x0), uint32_t(y1 - y0)};
++}
++
++bool DeferredCommandBuffer::HoistCopyBeforeRenderPass(VkBuffer src_buffer, VkBuffer dst_buffer,
++                                                      uint32_t region_count,
++                                                      const VkBufferCopy* regions,
++                                                      VkPipelineStageFlags read_stages,
++                                                      VkAccessFlags read_access) {
++  if (!kTileRenderer || pass_begin_ == SIZE_MAX) {
++    return false;
++  }
++  VkBufferMemoryBarrier barrier;
++  barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++  barrier.pNext = nullptr;
++  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++  barrier.buffer = dst_buffer;
++  barrier.offset = 0;
++  barrier.size = VK_WHOLE_SIZE;
++  const bool first = hoist_end_ == SIZE_MAX;
++  const size_t insert_at = first ? pass_begin_ : hoist_end_;
++  const size_t old_size = command_stream_.size();
++  if (first) {
++    barrier.srcAccessMask = read_access;
++    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    CmdVkPipelineBarrier(read_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier,
++                         0, nullptr);
++  }
++  CmdVkCopyBuffer(src_buffer, dst_buffer, region_count, regions);
++  const size_t copies_end = command_stream_.size();
++  if (first) {
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = read_access;
++    CmdVkPipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, read_stages, 0, 0, nullptr, 1, &barrier,
++                         0, nullptr);
++  }
++  const size_t added = command_stream_.size() - old_size;
++  std::rotate(command_stream_.begin() + insert_at, command_stream_.begin() + old_size,
++              command_stream_.end());
++  hoist_end_ = insert_at + (copies_end - old_size);
++  MovePass(added);
++  return true;
++}
++
++void DeferredCommandBuffer::MovePass(size_t added) {
++  if (last_draw_end_ > pass_begin_) {
++    last_draw_end_ += added;
++  }
++  pass_begin_ += added;
++  for (auto& clear : pass_clears_) {
++    clear.first += added;
++  }
++}
++
++void DeferredCommandBuffer::EndHoist() {
++  // After the copies already moved before the pass, which may be of the data
++  // used here.
++  const size_t added = command_stream_.size() - hoist_start_;
++  std::rotate(command_stream_.begin() + pass_begin_, command_stream_.begin() + hoist_start_,
++              command_stream_.end());
++  hoist_start_ = SIZE_MAX;
++  MovePass(added);
+ }
+ 
+ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -41,6 +157,40 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+       command_processor_.GetVulkanDevice()->functions();
+   const uintmax_t* stream = command_stream_.data();
+   size_t stream_remaining = command_stream_.size();
++  static int dumps_left = 0;
++  const std::string dump_path = REXCVAR_GET(gpu_dump_commands);
++  if (!dump_path.empty()) {
++    if (!dumps_left) {
++      dumps_left = 4;
++    }
++    if (std::FILE* dump = std::fopen(dump_path.c_str(), "a")) {
++      static const char* const kNames[] = {
++          "BeginRenderPass", "BeginQuery", "BindSets", "BindIndex", "BindPipeline", "BindVertex",
++          "ClearAttachments", "ClearColor", "CopyBuffer", "CopyBufferToImage", "CopyQuery",
++          "Dispatch", "Draw", "DrawIndexed", "EndQuery", "EndRenderPass", "BeginRendering",
++          "EndRendering", "Barrier", "Push", "ResetQuery", "BlendConstants", "DepthBias", "Scissor",
++          "StencilCompare", "StencilRef", "StencilWrite", "Viewport"};
++      std::fprintf(dump, "Submission\n");
++      const uintmax_t* p = stream;
++      for (size_t left = stream_remaining; left;) {
++        const CommandHeader& h = *reinterpret_cast<const CommandHeader*>(p);
++        p += kCommandHeaderSizeElements;
++        std::fprintf(dump, "%s", kNames[size_t(h.command)]);
++        // The arguments, as they are.
++        for (size_t i = 0; i < h.arguments_size_elements && i < 12; ++i) {
++          std::fprintf(dump, " %llx", (unsigned long long)p[i]);
++        }
++        std::fputc('\n', dump);
++        p += h.arguments_size_elements;
++        left -= kCommandHeaderSizeElements + h.arguments_size_elements;
++      }
++      std::fclose(dump);
++    }
++    if (!--dumps_left) {
++      REXCVAR_SET(gpu_dump_commands, std::string());
++    }
++  }
++  REX_PROBE(gpu_probe.Begin(command_processor_.GetVulkanDevice(), command_buffer));
+   while (stream_remaining) {
+     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
+     stream += kCommandHeaderSizeElements;
+@@ -65,6 +215,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         } else {
+           render_pass_begin_info.pClearValues = nullptr;
+         }
++        REX_PROBE({
++          gpu_probe.Next(command_buffer, 'P');
++          REX_PROBE_PASS.extent = args.render_area.extent;
++          REX_PROBE_PASS.framebuffer = uint64_t(args.framebuffer);
++        });
+         dfn.vkCmdBeginRenderPass(command_buffer, &render_pass_begin_info, args.contents);
+       } break;
+ 
+@@ -140,6 +295,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkCopyBuffer: {
+         auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
++        REX_PROBE({
++          gpu_probe.Step(command_buffer, 'c');
++          ++REX_PROBE_PASS.copies;
++          const auto* r = reinterpret_cast<const VkBufferCopy*>(
++              reinterpret_cast<const uint8_t*>(stream) +
++              rex::align(sizeof(ArgsVkCopyBuffer), alignof(VkBufferCopy)));
++          for (uint32_t i = 0; i < args.region_count; ++i) REX_PROBE_PASS.bytes += r[i].size;
++        });
+         dfn.vkCmdCopyBuffer(command_buffer, args.src_buffer, args.dst_buffer, args.region_count,
+                             reinterpret_cast<const VkBufferCopy*>(
+                                 reinterpret_cast<const uint8_t*>(stream) +
+@@ -148,6 +311,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkCopyBufferToImage: {
+         auto& args = *reinterpret_cast<const ArgsVkCopyBufferToImage*>(stream);
++        REX_PROBE({ gpu_probe.Step(command_buffer, 'i'); });
+         dfn.vkCmdCopyBufferToImage(
+             command_buffer, args.src_buffer, args.dst_image, args.dst_image_layout,
+             args.region_count,
+@@ -165,18 +329,33 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkDispatch: {
+         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
++        REX_PROBE({ gpu_probe.Step(command_buffer, 'd'); ++REX_PROBE_PASS.dispatches; REX_PROBE_PASS.extent = {args.group_count_x, args.group_count_y}; });
++#if defined(__ANDROID__)
++        if (gpu_probe.experiment == 3) {
++          break;
++        }
++#endif
+         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
+                           args.group_count_z);
+       } break;
+ 
+       case Command::kVkDraw: {
+         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
++        REX_PROBE({ ++REX_PROBE_PASS.draws; REX_PROBE_PASS.vertices += args.vertex_count; });
+         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
+                       args.first_instance);
+       } break;
+ 
+       case Command::kVkDrawIndexed: {
+         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
++        REX_PROBE({ ++REX_PROBE_PASS.draws; REX_PROBE_PASS.vertices += args.index_count; });
++#if defined(__ANDROID__)
++        // 2 no big draws, 4 no indexed draws at all, 5 only the big ones.
++        if ((gpu_probe.experiment == 2 && args.index_count > 60) || gpu_probe.experiment == 4 ||
++            (gpu_probe.experiment == 5 && args.index_count <= 60)) {
++          break;
++        }
++#endif
+         dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
+                              args.first_index, args.vertex_offset, args.first_instance);
+       } break;
+@@ -188,6 +367,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkEndRenderPass:
+         dfn.vkCmdEndRenderPass(command_buffer);
++        REX_PROBE(gpu_probe.Next(command_buffer, 'g'));
+         break;
+ 
+       case Command::kVkBeginRendering: {
+@@ -253,6 +433,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+               reinterpret_cast<const uint8_t*>(stream) + barrier_offset_bytes);
+           barrier_offset_bytes += sizeof(VkImageMemoryBarrier) * args.image_memory_barrier_count;
+         }
++        REX_PROBE({ gpu_probe.Step(command_buffer, 'b'); ++REX_PROBE_PASS.barriers; });
+         dfn.vkCmdPipelineBarrier(command_buffer, args.src_stage_mask, args.dst_stage_mask,
+                                  args.dependency_flags, args.memory_barrier_count, memory_barriers,
+                                  args.buffer_memory_barrier_count, buffer_memory_barriers,
+@@ -285,6 +466,13 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkSetScissor: {
+         auto& args = *reinterpret_cast<const ArgsVkSetScissor*>(stream);
++#if defined(__ANDROID__)
++        if (gpu_probe.experiment == 1) {
++          const VkRect2D tiny = {{0, 0}, {16, 16}};
++          dfn.vkCmdSetScissor(command_buffer, 0, 1, &tiny);
++          break;
++        }
++#endif
+         dfn.vkCmdSetScissor(command_buffer, args.first_scissor, args.scissor_count,
+                             reinterpret_cast<const VkRect2D*>(
+                                 reinterpret_cast<const uint8_t*>(stream) +
+@@ -322,6 +510,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+     stream += header.arguments_size_elements;
+     stream_remaining -= header.arguments_size_elements;
+   }
++  REX_PROBE(gpu_probe.Stamp(command_buffer));
+ }
+ 
+ void DeferredCommandBuffer::CmdVkPipelineBarrier(
+diff --git a/src/graphics/vulkan/gpu_probe.h b/src/graphics/vulkan/gpu_probe.h
+new file mode 100644
+index 0000000..58a1805
+--- /dev/null
++++ b/src/graphics/vulkan/gpu_probe.h
+@@ -0,0 +1,133 @@
++#pragma once
++// Diagnostics (Android, gpu_frame_probe = true): logs what one frame in every
++// ten seconds is made of, with the GPU time of each render pass.
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++#include <rex/logging.h>
++#include <rex/ui/vulkan/device.h>
++
++namespace rex::graphics::vulkan {
++
++struct GpuProbe {
++  static constexpr uint32_t kQueries = 1024;
++  struct Pass {
++    char kind;  // P render pass, g the work between passes
++    uint32_t draws = 0, vertices = 0, dispatches = 0, copies = 0, barriers = 0;
++    VkExtent2D extent{};
++    uint64_t framebuffer = 0;
++    uint64_t bytes = 0;
++    double ms = 0;
++  };
++  bool sampling = false;
++  // What the sampled frame is drawn with: 0 normally, 1 no pixels (tiny
++  // scissor), 2 no big draws' vertices.
++  uint32_t experiment = 0;
++  std::vector<Pass> frame;      // finished submissions of the sampled frame
++  std::vector<Pass> recording;  // current submission
++  uint32_t submissions = 0;
++  VkQueryPool pool = VK_NULL_HANDLE;
++  uint32_t query = 0;
++  double period_ns = 1.0;
++  PFN_vkCmdWriteTimestamp write_timestamp = nullptr;
++  PFN_vkGetQueryPoolResults get_results = nullptr;
++  std::chrono::steady_clock::time_point next = std::chrono::steady_clock::now();
++
++  void Stamp(VkCommandBuffer cb) {
++    if (query < kQueries) {
++      write_timestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, query);
++    }
++    ++query;
++  }
++  void Next(VkCommandBuffer cb, char kind) {
++    Stamp(cb);
++    recording.push_back(Pass{kind});
++  }
++  // Outside render passes, times every command on its own.
++  void Step(VkCommandBuffer cb, char kind) {
++    if (recording.back().kind != 'P') {
++      Next(cb, kind);
++    }
++  }
++  void Begin(const ui::vulkan::VulkanDevice* device, VkCommandBuffer cb) {
++    const auto& dfn = device->functions();
++    if (!pool) {
++      const auto& ifn = device->vulkan_instance()->functions();
++      write_timestamp = PFN_vkCmdWriteTimestamp(
++          ifn.vkGetDeviceProcAddr(device->device(), "vkCmdWriteTimestamp"));
++      get_results = PFN_vkGetQueryPoolResults(
++          ifn.vkGetDeviceProcAddr(device->device(), "vkGetQueryPoolResults"));
++      VkPhysicalDeviceProperties properties;
++      ifn.vkGetPhysicalDeviceProperties(device->physical_device(), &properties);
++      period_ns = properties.limits.timestampPeriod;
++      VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      info.queryCount = kQueries;
++      dfn.vkCreateQueryPool(device->device(), &info, nullptr, &pool);
++    }
++    recording.clear();
++    query = 0;
++    dfn.vkCmdResetQueryPool(cb, pool, 0, kQueries);
++    Next(cb, 'g');
++  }
++  // After the submission has been queued. Waits for it: sampled frames only.
++  void Submitted(const ui::vulkan::VulkanDevice* device) {
++    ++submissions;
++    const uint32_t count = std::min(query, kQueries);
++    std::vector<uint64_t> t(count);
++    if (count > 1 && get_results(device->device(), pool, 0, count, count * 8, t.data(), 8,
++                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
++      for (uint32_t i = 0; i + 1 < count && i < recording.size(); ++i) {
++        recording[i].ms = double(int64_t(t[i + 1] - t[i])) * period_ns * 1e-6;
++      }
++    }
++    frame.insert(frame.end(), recording.begin(), recording.end());
++  }
++  // experiment_now: 0 = draw normally. Never set by the probe itself: the others
++  // spoil the picture, to measure what is left without a part of the work.
++  void Swap(bool enabled, uint32_t experiment_now) {
++    if (sampling) {
++      Pass total{'T'};
++      uint32_t passes = 0;
++      double pass_ms = 0;
++      for (const Pass& p : frame) {
++        total.draws += p.draws;
++        total.vertices += p.vertices;
++        total.dispatches += p.dispatches;
++        total.copies += p.copies;
++        total.barriers += p.barriers;
++        total.ms += p.ms;
++        total.bytes += p.bytes;
++        if (p.kind == 'P') ++passes, pass_ms += p.ms;
++      }
++      std::string text = fmt::format(
++          "gpu frame (experiment {}): {} submissions, {} passes {:.1f} ms, other work {:.1f} ms, {} draws, {} "
++          "vertices, {} dispatches, {} copies ({} KB), {} barriers",
++          experiment, submissions, passes, pass_ms, total.ms - pass_ms, total.draws, total.vertices,
++          total.dispatches, total.copies, total.bytes >> 10, total.barriers);
++      for (const Pass& p : frame) {
++        if (p.ms < 0.3) continue;
++        text += fmt::format("\n  {} {:.2f} ms {}x{} fb{:x} draws {} verts {} disp {} copy {} ({} KB) barr {}",
++                            p.kind, p.ms, p.extent.width, p.extent.height, p.framebuffer & 0xFFFFFF,
++                            p.draws, p.vertices, p.dispatches, p.copies, p.bytes >> 10, p.barriers);
++      }
++      REXGPU_INFO("{}", text);
++      sampling = false;
++    }
++    experiment = experiment_now;
++    frame.clear();
++    submissions = 0;
++    const auto now = std::chrono::steady_clock::now();
++    if (enabled && now >= next) {
++      sampling = true;
++      next = now + std::chrono::seconds(3);
++    }
++  }
++};
++inline GpuProbe gpu_probe;
++
++}  // namespace rex::graphics::vulkan
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
-index 91ac08f..038759a 100644
+index 91ac08f..7602211 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp
 +++ b/src/graphics/vulkan/pipeline_cache.cpp
-@@ -59,6 +59,8 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
+@@ -49,6 +49,20 @@
+ #include <rex/types.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++REXCVAR_DEFINE_BOOL(shader_plain_textures, true, "GPU/Shader",
++                    "Compile a shorter pixel shader for draws whose textures all have plain "
++                    "unsigned components")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(shader_skip_unused_sample_mask, true, "GPU/Shader",
++                    "Don't output a sample mask from pixel shaders when alpha to coverage is off")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(shader_plain_vertices, true, "GPU/Shader",
++                    "Compile shorter vertex shaders, with the byte order of the vertex buffers "
++                    "and the kind of the textures already known")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_INT32(
+     vulkan_pipeline_creation_threads, -1, "GPU/Vulkan",
+     "Number of pipeline creation threads for Vulkan async pipeline creation (-1 for auto)")
+@@ -59,6 +73,8 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                      "Render tessellation as wireframe")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
  
@@ -3842,7 +6220,94 @@ index 91ac08f..038759a 100644
  namespace rex::graphics::vulkan {
  
  namespace {
-@@ -3291,8 +3293,11 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+@@ -427,6 +443,9 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+         rex::path_to_utf8(pipeline_storage_file_path));
+     return;
+   }
++  // Files opened for appending are read from the end initially in some C
++  // libraries (Android, macOS, iOS), and would seem empty.
++  rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_SET);
+   pipeline_storage_file_flush_needed_ = false;
+   // 'XEPS'.
+   const uint32_t pipeline_storage_magic = 0x53504558;
+@@ -512,6 +531,9 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     pipeline_storage_file_ = nullptr;
+     return;
+   }
++  // Files opened for appending are read from the end initially in some C
++  // libraries (Android, macOS, iOS), and would seem empty.
++  rex::filesystem::Seek(shader_storage_file_, 0, SEEK_SET);
+   ++shader_storage_index_;
+   shader_storage_file_flush_needed_ = false;
+   struct {
+@@ -955,6 +977,29 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentVertexShaderM
+       device_properties.shaderCullDistance &&
+       (shader.writes_point_size_edge_flag_kill_vertex() & 0b100) && !pa_cl_clip_cntl.vtx_kill_or);
+ 
++  if (REXCVAR_GET(shader_plain_vertices)) {
++    const auto& vertex_bindings = shader.vertex_bindings();
++    if (!vertex_bindings.empty()) {
++      const xenos::Endian endian = regs.GetVertexFetch(vertex_bindings[0].fetch_constant).endian;
++      bool same = true;
++      for (const Shader::VertexBinding& binding : vertex_bindings) {
++        same = same && regs.GetVertexFetch(binding.fetch_constant).endian == endian;
++      }
++      if (same) {
++        modification.vertex.fetch_endian_known = 1;
++        modification.vertex.fetch_endian = uint32_t(endian);
++      }
++    }
++    if (!shader.texture_bindings().empty()) {
++      bool plain = true;
++      for (const Shader::TextureBinding& binding : shader.texture_bindings()) {
++        const xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(binding.fetch_constant);
++        plain = plain && !((fetch.dword_0 >> 2) & 0xFF) && !fetch.exp_adjust;
++      }
++      modification.vertex.plain_textures = plain;
++    }
++  }
++
+   return modification;
+ }
+ 
+@@ -987,6 +1032,16 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
+     modification.pixel.param_gen_point = 0;
+   }
+ 
++  bool plain_textures = REXCVAR_GET(shader_plain_textures);
++  for (const Shader::TextureBinding& binding : shader.texture_bindings()) {
++    if (!plain_textures) {
++      break;
++    }
++    const xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(binding.fetch_constant);
++    plain_textures = !((fetch.dword_0 >> 2) & 0xFF) && !fetch.exp_adjust;
++  }
++  modification.pixel.plain_textures = plain_textures;
++
+   if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
+     using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
+     if (render_target_cache_.depth_float24_convert_in_pixel_shader() &&
+@@ -1003,6 +1058,9 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
+         modification.pixel.depth_stencil_mode = DepthStencilMode::kEarlyHint;
+       } else {
+         modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
++        modification.pixel.alpha_to_mask_off =
++            REXCVAR_GET(shader_skip_unused_sample_mask) &&
++            !regs.Get<reg::RB_COLORCONTROL>().alpha_to_mask_enable;
+       }
+     }
+   }
+@@ -1242,6 +1300,9 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
+     REXGPU_ERROR("Shader {:016X} translation failed; marking as ignored", shader.ucode_data_hash());
+     return false;
+   }
++  if (!REXCVAR_GET(dump_shaders).empty()) {
++    translation.Dump(REXCVAR_GET(dump_shaders), "vk");
++  }
+   if (translation.GetOrCreateShaderModule() == VK_NULL_HANDLE) {
+     return false;
+   }
+@@ -3291,8 +3352,11 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
      multisample_state.rasterizationSamples =
          VkSampleCountFlagBits(uint32_t(1) << uint32_t(description.render_pass_key.msaa_samples));
    }
@@ -3856,10 +6321,24 @@ index 91ac08f..038759a 100644
      multisample_state.minSampleShading = 1.0f;
    }
 diff --git a/src/graphics/vulkan/primitive_processor.cpp b/src/graphics/vulkan/primitive_processor.cpp
-index cdbedae..4cf08b3 100644
+index cdbedae..345d1f2 100644
 --- a/src/graphics/vulkan/primitive_processor.cpp
 +++ b/src/graphics/vulkan/primitive_processor.cpp
-@@ -199,7 +199,11 @@ bool VulkanPrimitiveProcessor::InitializeBuiltinIndexBuffer(
+@@ -51,7 +51,13 @@ bool VulkanPrimitiveProcessor::Initialize() {
+   // Default to D3D12-like geometry-shader-based handling when available, but
+   // allow opting into Vulkan fallback paths for debugging and downlevel
+   // compatibility testing.
++  // Not on Android: Mali GPUs run geometry shaders in software. The terrain
++  // (quads) took more than twice as long to draw with them on a Mali-G57.
++#if defined(__ANDROID__)
++  bool geometry_shader_primitive_emulation_allowed = false;
++#else
+   bool geometry_shader_primitive_emulation_allowed = device_properties.geometryShader;
++#endif
+   bool quad_lists_supported_without_conversion =
+       geometry_shader_primitive_emulation_allowed &&
+       !REXCVAR_GET(vulkan_force_convert_quad_lists_to_triangle_lists);
+@@ -199,7 +205,11 @@ bool VulkanPrimitiveProcessor::InitializeBuiltinIndexBuffer(
      return false;
    }
    fill_callback(mapping);
@@ -3871,6 +6350,232 @@ index cdbedae..4cf08b3 100644
 +  ui::vulkan::util::FlushMappedMemoryRange(vulkan_device, builtin_index_buffer_upload_memory_,
                                             upload_memory_type);
    dfn.vkUnmapMemory(device, builtin_index_buffer_upload_memory_);
+ 
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 0298f06..6e1de15 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -5020,6 +5020,33 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+       transfer_scissor.offset.x = 0;
+       transfer_scissor.offset.y = 0;
+       transfer_scissor.extent = transfer_framebuffer->host_extent;
++#if defined(__ANDROID__)
++      // Only what is being transferred: the area of the render pass is limited
++      // to the scissor, and tile-based GPUs load and store all of the area.
++      {
++        uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
++        for (const Transfer& transfer : current_transfers) {
++          Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
++          uint32_t count = transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
++                                                  dest_rt_key.msaa_samples, dest_is_64bpp,
++                                                  rectangles, resolve_clear_rectangle);
++          for (uint32_t j = 0; j < count; ++j) {
++            x0 = std::min(x0, rectangles[j].x_pixels);
++            y0 = std::min(y0, rectangles[j].y_pixels);
++            x1 = std::max(x1, rectangles[j].x_pixels + rectangles[j].width_pixels);
++            y1 = std::max(y1, rectangles[j].y_pixels + rectangles[j].height_pixels);
++          }
++        }
++        x1 = std::min(x1 * draw_resolution_scale_x(), transfer_scissor.extent.width);
++        y1 = std::min(y1 * draw_resolution_scale_y(), transfer_scissor.extent.height);
++        x0 *= draw_resolution_scale_x();
++        y0 *= draw_resolution_scale_y();
++        if (x0 < x1 && y0 < y1) {
++          transfer_scissor.offset = {int32_t(x0), int32_t(y0)};
++          transfer_scissor.extent = {x1 - x0, y1 - y0};
++        }
++      }
++#endif
+       command_processor_.SetScissor(transfer_scissor);
+ 
+       for (auto it = current_transfer_invocations_.cbegin();
+diff --git a/src/graphics/vulkan/shared_memory.cpp b/src/graphics/vulkan/shared_memory.cpp
+index 6788214..5536406 100644
+--- a/src/graphics/vulkan/shared_memory.cpp
++++ b/src/graphics/vulkan/shared_memory.cpp
+@@ -268,11 +268,59 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_alloca
+   return true;
+ }
+ 
++#if defined(__ANDROID__)
++void VulkanSharedMemory::RangesRequested(
++    const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
++  draw_ranges_.insert(draw_ranges_.end(), ranges.begin(), ranges.end());
++  MarkRead(ranges);
++}
++
++void VulkanSharedMemory::MarkRead(const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
++  for (const auto& range : ranges) {
++    const uint32_t first = range.first >> page_size_log2();
++    const uint32_t last = (range.first + range.second - 1) >> page_size_log2();
++    for (uint32_t block = first >> 6; block <= last >> 6; ++block) {
++      uint64_t bits = UINT64_MAX;
++      if (block == first >> 6) {
++        bits &= UINT64_MAX << (first & 63);
++      }
++      if (block == last >> 6) {
++        bits &= UINT64_MAX >> (63 - (last & 63));
++      }
++      pass_blocks_[block] |= bits;
++    }
++  }
++}
++
++bool VulkanSharedMemory::CanHoistUpload(
++    const std::vector<std::pair<uint32_t, uint32_t>>& page_ranges) const {
++  // Only when the buffer is just being read, and none of the pages may have
++  // been read in this pass: earlier draws must see the old data.
++  if (!command_processor_.IsInRenderPass() || last_usage_ != Usage::kRead ||
++      last_written_range_.second) {
++    return false;
++  }
++  for (const auto& range : page_ranges) {
++    for (uint32_t page = range.first; page < range.first + range.second; ++page) {
++      auto it = pass_blocks_.find(page >> 6);
++      if (it != pass_blocks_.end() && (it->second >> (page & 63) & 1)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++#endif
++
+ bool VulkanSharedMemory::UploadRanges(
+     const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) {
+   if (upload_page_ranges.empty()) {
+     return true;
+   }
++#if defined(__ANDROID__)
++  const bool hoist = CanHoistUpload(upload_page_ranges);
++  if (!hoist)
++#endif
+   // upload_page_ranges are sorted, use them to determine the range for the
+   // ordering barrier.
+   Use(Usage::kTransferDestination,
+@@ -280,8 +328,25 @@ bool VulkanSharedMemory::UploadRanges(
+                      (upload_page_ranges.back().first + upload_page_ranges.back().second -
+                       upload_page_ranges.front().first)
+                          << page_size_log2()));
++#if defined(__ANDROID__)
++  if (!hoist)
++#endif
+   command_processor_.SubmitBarriers(true);
+   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
++  const auto copy_regions = [&](VkBuffer source) {
++#if defined(__ANDROID__)
++    if (hoist) {
++      VkPipelineStageFlags read_stages;
++      VkAccessFlags read_access;
++      GetUsageMasks(Usage::kRead, read_stages, read_access);
++      command_buffer.HoistCopyBeforeRenderPass(source, buffer_, uint32_t(upload_regions_.size()),
++                                               upload_regions_.data(), read_stages, read_access);
++      return;
++    }
++#endif
++    command_buffer.CmdVkCopyBuffer(source, buffer_, uint32_t(upload_regions_.size()),
++                                   upload_regions_.data());
++  };
+   uint64_t submission_current = command_processor_.GetCurrentSubmission();
+   bool successful = true;
+   upload_regions_.clear();
+@@ -306,8 +371,7 @@ bool VulkanSharedMemory::UploadRanges(
+                   upload_buffer_size);
+       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
+         assert_true(upload_buffer_previous != VK_NULL_HANDLE);
+-        command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+-                                       uint32_t(upload_regions_.size()), upload_regions_.data());
++        copy_regions(upload_buffer_previous);
+         upload_regions_.clear();
+       }
+       upload_buffer_previous = upload_buffer;
+@@ -325,8 +389,7 @@ bool VulkanSharedMemory::UploadRanges(
+   }
+   if (!upload_regions_.empty()) {
+     assert_true(upload_buffer_previous != VK_NULL_HANDLE);
+-    command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+-                                   uint32_t(upload_regions_.size()), upload_regions_.data());
++    copy_regions(upload_buffer_previous);
+     upload_regions_.clear();
+   }
+   return successful;
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index ecbd940..cb7bcfe 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -33,6 +33,10 @@
+ #include <rex/ui/vulkan/ui_samplers.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++REXCVAR_DEFINE_BOOL(vulkan_load_textures_before_pass, true, "GPU/Vulkan",
++                    "On tile-based GPUs, update textures not used yet in a render pass before it "
++                    "instead of splitting it")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
+ 
+ namespace rex::graphics::vulkan {
+@@ -596,6 +600,7 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
+     if (binding_texture != nullptr) {
+       // Will be referenced by the command buffer, so mark as used.
+       binding_texture->MarkAsUsed();
++      binding_texture->SetLastDraw(command_processor_.deferred_command_buffer().draw_count() + 1);
+       VulkanTexture::Usage old_usage =
+           binding_texture->SetUsage(VulkanTexture::Usage::kGuestShaderSampled);
+       if (old_usage != VulkanTexture::Usage::kGuestShaderSampled) {
+@@ -612,6 +617,8 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
+     VulkanTexture* binding_texture_signed = static_cast<VulkanTexture*>(binding->texture_signed);
+     if (binding_texture_signed != nullptr) {
+       binding_texture_signed->MarkAsUsed();
++      binding_texture_signed->SetLastDraw(
++          command_processor_.deferred_command_buffer().draw_count() + 1);
+       VulkanTexture::Usage old_usage =
+           binding_texture_signed->SetUsage(VulkanTexture::Usage::kGuestShaderSampled);
+       if (old_usage != VulkanTexture::Usage::kGuestShaderSampled) {
+@@ -1364,6 +1371,24 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+         level_host_layout.y_pitch_blocks * level_guest_z_extent_texels;
+     host_buffer_size += level_host_layout.slice_size_bytes * array_size;
+   }
++  // If nothing in the current render pass has used the texture, it can be loaded
++  // before the pass. For tile-based GPUs, where splitting the pass is expensive.
++  bool before_pass = false;
++#if defined(__ANDROID__)
++  before_pass = REXCVAR_GET(vulkan_load_textures_before_pass) && !texture_key.scaled_resolve &&
++                static_cast<VulkanSharedMemory&>(shared_memory()).IsOnlyReadInPass() &&
++                vulkan_texture.last_draw() <=
++                    command_processor_.deferred_command_buffer().draw_count_before_pass() &&
++                command_processor_.BeginRecordingBeforePass();
++#endif
++  struct RecordingBeforePass {
++    VulkanCommandProcessor* command_processor;
++    ~RecordingBeforePass() {
++      if (command_processor) {
++        command_processor->EndRecordingBeforePass();
++      }
++    }
++  } recording_before_pass{before_pass ? &command_processor_ : nullptr};
+   VulkanCommandProcessor::ScratchBufferAcquisition scratch_buffer_acquisition(
+       command_processor_.AcquireScratchGpuBuffer(
+           host_buffer_size, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT));
+@@ -1783,6 +1808,20 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+     copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
+   }
+ 
++  if (before_pass) {
++    // Make it ready to be used in the pass.
++    VkPipelineStageFlags src_stage_mask, dst_stage_mask;
++    VkAccessFlags src_access_mask, dst_access_mask;
++    VkImageLayout old_layout, new_layout;
++    GetTextureUsageMasks(vulkan_texture.SetUsage(VulkanTexture::Usage::kGuestShaderSampled),
++                         src_stage_mask, src_access_mask, old_layout);
++    GetTextureUsageMasks(VulkanTexture::Usage::kGuestShaderSampled, dst_stage_mask,
++                         dst_access_mask, new_layout);
++    command_processor_.PushImageMemoryBarrier(
++        vulkan_texture.image(), ui::vulkan::util::InitializeSubresourceRange(), src_stage_mask,
++        dst_stage_mask, src_access_mask, dst_access_mask, old_layout, new_layout);
++  }
++
+   return true;
+ }
  
 diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
 index 3ea3535..000bf3f 100644
@@ -4870,10 +7575,10 @@ index 0000000..1e30696
 +#endif  // !REX_PLATFORM_IOS && !REX_PLATFORM_ANDROID
 diff --git a/src/input/touch/touch_controls_android.cpp b/src/input/touch/touch_controls_android.cpp
 new file mode 100644
-index 0000000..b67b4df
+index 0000000..7be5ff3
 --- /dev/null
 +++ b/src/input/touch/touch_controls_android.cpp
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,861 @@
 +/**
 + * @file        input/touch/touch_controls_android.cpp
 + * @brief       On-screen gamepad for Android, drawn with ImGui.
@@ -5093,6 +7798,10 @@ index 0000000..b67b4df
 +  void OnTouchEvent(rex::ui::TouchEvent& e) override {
 +    const float scale = PhysicalToLogical();
 +    const Vec2 point{e.x() * scale, e.y() * scale};
++    if (e.action() == rex::ui::TouchEvent::Action::kDown) {
++      screen_touched_ = true;
++      RefreshVisibility(false);
++    }
 +    switch (e.action()) {
 +      case rex::ui::TouchEvent::Action::kDown:
 +        if (TouchBegan(e.pointer_id(), point)) e.set_handled(true);
@@ -5173,7 +7882,13 @@ index 0000000..b67b4df
 +
 +  void RefreshVisibility(bool force) {
 +    const std::string mode = REXCVAR_GET(touch_controls);
-+    const bool visible = mode == "on" || (mode == "auto" && !HasConnectedGameController());
++    // Not over a system pop-up: the controls cover its text and take the taps
++    // meant for its buttons.
++    const bool system_ui_active = hooks_.is_system_ui_active && hooks_.is_system_ui_active();
++    const bool visible =
++        !system_ui_active &&
++        (mode == "on" || (mode == "auto" && !HasConnectedGameController() &&
++                          (screen_touched_ || Now() - created_time_ > 8.0)));
 +    if (force || visible != visible_) {
 +      visible_ = visible;
 +      if (!visible_) {
@@ -5181,7 +7896,6 @@ index 0000000..b67b4df
 +      }
 +      PublishResolvedState();
 +    }
-+    const bool system_ui_active = hooks_.is_system_ui_active && hooks_.is_system_ui_active();
 +    SetLookZoneEnabled(!system_ui_active && !touch::TouchMenuActive());
 +  }
 +
@@ -5684,6 +8398,11 @@ index 0000000..b67b4df
 +  touch::TouchResolvedState last_published_state_{};
 +  uint32_t next_packet_number_ = 1;
 +  bool visible_ = false;
++  // A handheld's own controller is only reported a few seconds after launch.
++  // Until then the controls stay hidden, rather than flashing up over the intro
++  // and vanishing again - unless the player touches the screen.
++  bool screen_touched_ = false;
++  double created_time_ = Now();
 +  bool look_zone_enabled_ = true;
 +  size_t move_control_index_ = SIZE_MAX;
 +  float layout_width_ = -1.0f;
@@ -8242,8 +10961,20 @@ index 0000000..e3a3b0d
 +}
 +
 +}  // namespace rex::input::touch
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 1fb1e16..0b921cd 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -34,6 +34,7 @@ u32 XamContentGetLicenseMask_entry(mapped_u32 mask_ptr, mapped_void overlapped_p
+   // seems to vary from game to game, but most appear to use bit 0 to indicate
+   // if the game is purchased or not.
+   *mask_ptr = REXCVAR_GET(license_mask);
++  REXKRNL_INFO("XamContentGetLicenseMask -> {:#x}", uint32_t(REXCVAR_GET(license_mask)));
+ 
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(),
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
-index 5a572ce..be0b519 100644
+index 5a572ce..9d00ad6 100644
 --- a/src/kernel/xam/xam_ui.cpp
 +++ b/src/kernel/xam/xam_ui.cpp
 @@ -9,6 +9,13 @@
@@ -8355,7 +11086,19 @@ index 5a572ce..be0b519 100644
      rex::thread::Fence fence;
      rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
      if (app_context &&
-@@ -265,6 +339,212 @@ class MessageBoxDialog : public XamDialog {
+@@ -234,7 +308,10 @@ class MessageBoxDialog : public XamDialog {
+     }
+     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+       if (description_.size()) {
+-        ImGui::Text("%s", description_.c_str());
++        // Wrapped to the screen: long messages ran off the edge on 4:3 displays.
++        ImGui::PushTextWrapPos(io.DisplaySize.x * 0.9f);
++        ImGui::TextUnformatted(description_.c_str());
++        ImGui::PopTextWrapPos();
+       }
+       if (first_draw) {
+         ImGui::SetKeyboardFocusHere();
+@@ -265,6 +342,212 @@ class MessageBoxDialog : public XamDialog {
  };
  
  // https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
@@ -8568,7 +11311,7 @@ index 5a572ce..be0b519 100644
  u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr,
                                u32 button_count, mapped_u32 button_ptrs, u32 active_button,
                                u32 flags, mapped_u32 result_ptr, mapped_void overlapped) {
-@@ -296,8 +576,11 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
+@@ -296,8 +579,11 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
    X_RESULT result;
    if (REXCVAR_GET(headless)) {
      // Auto-pick the focused button.
@@ -8582,7 +11325,7 @@ index 5a572ce..be0b519 100644
        return X_ERROR_SUCCESS;
      };
      result = xeXamDispatchHeadless(run, overlapped.guest_address());
-@@ -560,6 +843,11 @@ uint32_t XamShowMessageBoxUIEx_entry() {
+@@ -560,6 +846,11 @@ uint32_t XamShowMessageBoxUIEx_entry() {
    return 0;
  }
  
@@ -8594,7 +11337,7 @@ index 5a572ce..be0b519 100644
  }  // namespace xam
  }  // namespace kernel
  }  // namespace rex
-@@ -583,7 +871,7 @@ REX_EXPORT_STUB(__imp__XamNavigate);
+@@ -583,7 +874,7 @@ REX_EXPORT_STUB(__imp__XamNavigate);
  REX_EXPORT_STUB(__imp__XamNavigateBack);
  REX_EXPORT_STUB(__imp__XamOverrideHudOpenType);
  REX_EXPORT_STUB(__imp__XamShowAchievementDetailsUI);
@@ -8965,7 +11708,7 @@ index 754fa13..41360f4 100644
    }
  
 diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
-index 2b93005..54bea6a 100644
+index 2b93005..4252205 100644
 --- a/src/system/mmio_handler.cpp
 +++ b/src/system/mmio_handler.cpp
 @@ -25,6 +25,11 @@ using namespace rex::arch;
@@ -8980,7 +11723,27 @@ index 2b93005..54bea6a 100644
  MMIOHandler* MMIOHandler::global_handler_ = nullptr;
  
  MMIOHandler* MMIOHandler::global_handler() {
-@@ -417,6 +422,7 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+@@ -402,6 +407,19 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+     }
+   }
+   if (!range) {
++#if defined(__ANDROID__)
++    // Usually it's a watched page. Try that first: the recheck below reads all
++    // of /proc/self/maps, thousands of lines, with the global lock held - it was
++    // 40% of the main thread's time in this title.
++    if (access_violation_callback_) {
++      g_access_violation_pc = ex->pc();
++      if (access_violation_callback_(global_critical_region_.Acquire(),
++                                     access_violation_callback_context_, fault_host_address,
++                                     is_write)) {
++        return true;
++      }
++    }
++#endif
+     // Recheck if the pages are still protected (race condition - another thread
+     // clears the watch we just hit).
+     // Do this under the lock so we don't introduce another race condition.
+@@ -417,6 +435,7 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
      // The address is not found within any range, so either a write watch or an
      // actual access violation.
      if (access_violation_callback_) {
@@ -10067,7 +12830,7 @@ index c6f5730..5cfa488 100644
 +
 +#endif  // REX_PLATFORM_GNU_LINUX
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..f24bcb9 100644
+index 8197bb4..599da9e 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
 @@ -26,17 +26,21 @@ REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan
@@ -10107,6 +12870,14 @@ index 8197bb4..f24bcb9 100644
        REXLOG_WARN(
            "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
            "is required for Vulkan GPU emulation parity",
+@@ -633,6 +638,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     XE_UI_VULKAN_FEATURE(geometryShader)
+     XE_UI_VULKAN_FEATURE(tessellationShader)
+     XE_UI_VULKAN_FEATURE(sampleRateShading)
++    XE_UI_VULKAN_FEATURE(shaderStorageBufferArrayDynamicIndexing)
+     XE_UI_VULKAN_FEATURE(depthClamp)
+     XE_UI_VULKAN_FEATURE(fillModeNonSolid)
+     XE_UI_VULKAN_FEATURE(samplerAnisotropy)
 diff --git a/src/ui/vulkan/vulkan_moltenvk.cpp b/src/ui/vulkan/vulkan_moltenvk.cpp
 index e2e2c16..9240ee0 100644
 --- a/src/ui/vulkan/vulkan_moltenvk.cpp
@@ -10127,10 +12898,18 @@ index e2e2c16..9240ee0 100644
      "lib/libSPIRV-Tools-shared.dylib", "Frameworks/libSPIRV-Tools-shared.dylib"};
  constexpr std::array<std::string_view, 3> kIcdFiles = {"share/vulkan/icd.d/MoltenVK_icd.json",
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
-index 23645ef..57209d1 100644
+index 23645ef..799ec37 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/src/ui/vulkan/vulkan_presenter.cpp
-@@ -1841,6 +1841,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
+@@ -1841,6 +1842,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
              if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
                guest_output_flow.effect_count = 0;
              }
@@ -10141,6 +12920,41 @@ index 23645ef..57209d1 100644
            }
          }
        }
+@@ -2236,12 +2241,34 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+   present_info.pSwapchains = &paint_context_.swapchain;
+   present_info.pImageIndices = &swapchain_image_index;
+   present_info.pResults = nullptr;
++#if defined(__ANDROID__)
++  const auto paint_present_start = std::chrono::steady_clock::now();
++#endif
+   VkResult present_result;
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+   }
++#if defined(__ANDROID__)
++  {
++    // What reaches the screen, logged every 10 s (one thread paints at a time).
++    static uint32_t shown = 0;
++    static double present_ms = 0;
++    static auto period_start = paint_present_start;
++    const auto now = std::chrono::steady_clock::now();
++    const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
++    ++shown;
++    present_ms += ms(now - paint_present_start);
++    if (ms(now - period_start) >= 10000.0) {
++      REXLOG_INFO("screen: {:.1f} frames/s shown, present {:.1f} ms",
++                  shown * 1000.0 / ms(now - period_start), present_ms / shown);
++      shown = 0;
++      present_ms = 0;
++      period_start = now;
++    }
++  }
++#endif
+   switch (present_result) {
+     case VK_SUCCESS:
+       return PaintResult::kPresented;
 diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
 index 2251429..b1367ba 100644
 --- a/src/ui/window_sdl.cpp
@@ -10214,7 +13028,7 @@ index 2251429..b1367ba 100644
    float density = GetPixelDensity();
    WindowDestructionReceiver destruction_receiver(this);
 diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
-index dc0b4c2..c884279 100644
+index dc0b4c2..8d59ad5 100644
 --- a/src/ui/windowed_app_context_sdl.cpp
 +++ b/src/ui/windowed_app_context_sdl.cpp
 @@ -41,8 +41,12 @@ bool SDLWindowedAppContext::Initialize() {
@@ -10231,7 +13045,20 @@ index dc0b4c2..c884279 100644
    if (requested_driver.empty()) {
      requested_driver = "cocoa";
    }
-@@ -150,6 +154,19 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
+@@ -63,6 +67,12 @@ bool SDLWindowedAppContext::Initialize() {
+   }
+   wakeup_event_type_ = first;
+   paint_event_type_ = first + 1;
++#if REX_PLATFORM_ANDROID
++  // Every pump inside SDL_WaitEvent posts a poll marker, and on Android each
++  // posted event also wakes the waiter: the UI thread woke itself up forever
++  // and kept a whole core busy. Only SDL_PollEvent loops need the marker.
++  SDL_SetEventEnabled(SDL_EVENT_POLL_SENTINEL, false);
++#endif
+   if (!SDL_AddEventWatch(WatchEvent, this)) {
+     REXLOG_ERROR("SDL_AddEventWatch failed: {}", SDL_GetError());
+     return false;
+@@ -150,6 +160,19 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
        }
        break;
      }

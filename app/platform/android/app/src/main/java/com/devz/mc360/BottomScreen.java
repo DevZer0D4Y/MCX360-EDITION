@@ -3,10 +3,14 @@ package com.devz.mc360;
 import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
@@ -18,31 +22,27 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 
-import java.util.ArrayList;
+import java.util.HashMap;
 
 /**
- * Second-screen panel for dual-screen handhelds (AYN Thor and the like): while
- * the game runs on the main display, the other display shows coordinates, a
- * trail map of where you have walked, the hotbar (tap a slot to select it) and
- * buttons for inventory, crafting and the rest. Phones have no second display,
- * so nothing is shown there.
+ * Second-screen panel for dual-screen handhelds (AYN Thor and the like), laid
+ * out like the console editions' touch screen: hearts, armour, hunger and
+ * level, the hotbar (tap a slot to select it), the coordinates, a map of the
+ * land around you, and buttons for the inventory, crafting and pause. Drawn
+ * with the game's own pictures and font. Phones have no second display, so
+ * nothing is shown there.
  *
- * Buttons press a virtual controller inside the runtime (the "app pad"), so
- * they behave exactly like the matching pad buttons.
+ * A button opens its screen and closes it again. They press a virtual
+ * controller inside the runtime (the "app pad"), like the real pad's buttons.
  */
 public final class BottomScreen implements DisplayManager.DisplayListener {
     private static final String TAG = "MC360Bottom";
 
-    // XInput button bits.
-    static final int DPAD_UP = 0x0001, DPAD_DOWN = 0x0002, DPAD_LEFT = 0x0004, DPAD_RIGHT = 0x0008;
-    static final int START = 0x0010, BACK = 0x0020, LTHUMB = 0x0040, RTHUMB = 0x0080;
-    static final int LB = 0x0100, RB = 0x0200, A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000;
-
-    static native void nativePress(int buttons, int ms);
-    static native void nativeHold(int buttons);
-    static native void nativeTriggers(int lt, int rt);
+    static native void nativeToggle(int button);
     static native void nativeSelect(int slot);
     static native boolean nativeSnapshot(float[] out);
+    static native int nativeMap(int version, int[] pixels, int[] origin);
+    static native byte[] nativeGameFile(String path);
 
     private final Activity activity;
     private final DisplayManager displays;
@@ -119,63 +119,60 @@ public final class BottomScreen implements DisplayManager.DisplayListener {
             // Touch only: never take focus from the game window, or the
             // built-in controls would start going to this panel.
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             setContentView(new PanelView(getContext()));
-        }
-    }
-
-    /** One button on the panel. */
-    private static final class Key {
-        final String label;
-        final int buttons;
-        final boolean toggle;   // stays held until tapped again (sneak)
-        final int trigger;      // 1 = LT, 2 = RT: held while the finger is down
-        boolean on;
-        final RectF rect = new RectF();
-        Key(String label, int buttons, boolean toggle, int trigger) {
-            this.label = label; this.buttons = buttons; this.toggle = toggle; this.trigger = trigger;
+            MC360Activity.hideSystemBars(getWindow());
         }
     }
 
     private static final class PanelView extends View {
-        private final float[] snap = new float[23];
-        private boolean live;
-        private final ArrayList<float[]> trail = new ArrayList<>();
-        private final Key[] keys = {
-            new Key("Inventory", BottomScreen.Y, false, 0),
-            new Key("Crafting", BottomScreen.X, false, 0),
-            new Key("Drop", BottomScreen.B, false, 0),
-            new Key("Pause", START, false, 0),
-            new Key("Sneak", RTHUMB, true, 0),
-            new Key("Camera", LTHUMB, false, 0),
-            new Key("Jump", BottomScreen.A, false, 0),
-            new Key("Players", BACK, false, 0),
-            new Key("Use", 0, false, 1),
-            new Key("Attack", 0, false, 2),
-            new Key("\u25C0 Slot", LB, false, 0),
-            new Key("Slot \u25B6", RB, false, 0),
-        };
+        // The snapshot (mc360_panel.h).
+        private static final int SELECTED = 1, SLOTS = 2, POS_X = 29, POS_Y = 30, POS_Z = 31,
+                YAW = 32, HEALTH = 33, FOOD = 34, ARMOR = 35, LEVEL = 36, PROGRESS = 37, SIZE = 38;
+        private static final int MAP = 128;
+
+        // Everything is laid out on a canvas 320 wide, like the 3DS screen.
+        private static final float WIDTH = 320f;
+        private static final int FACE = 0xFFC6C6C6, LIGHT = 0xFFFFFFFF, DARK = 0xFF555555;
+        private static final int SLOT_FACE = 0xFF8B8B8B, SLOT_DARK = 0xFF373737;
+
+        private final float[] snap = new float[SIZE], shown = new float[SIZE];
+        private boolean live, wasLive;
+        private Bitmap font, icons, terrain, items, parchment, markers;
+        private final int[] glyphWidth = new int[256];
+        private final HashMap<Integer, Bitmap> pictures = new HashMap<>();
+        private final int[] mapPixels = new int[MAP * MAP], mapOrigin = new int[2];
+        private final Bitmap map = Bitmap.createBitmap(MAP, MAP, Bitmap.Config.ARGB_8888);
+        private int mapVersion = -1;
+        private boolean mapClose;
+        private long nextLoad;
+
         private final RectF[] slots = new RectF[9];
         private final RectF mapRect = new RectF();
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF[] buttons = { new RectF(), new RectF(), new RectF() };
+        private int pressed = -1;
+        private float unit = 1f, height = 279f;
+        private float statsY, hotbarY, xpY, coordsY;
+
+        private final Paint fill = new Paint();
+        private final Paint pixel = new Paint();   // no smoothing: pixel art
         private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Rect src = new Rect();
+        private final RectF dst = new RectF();
         private final Handler handler = new Handler(Looper.getMainLooper());
-        private int heldButtons;      // from toggles
-        private int lt, rt;
         private final Runnable tick = new Runnable() {
             @Override public void run() {
                 refresh();
-                handler.postDelayed(this, 100);
+                handler.postDelayed(this, 50);
             }
         };
 
         PanelView(Context context) {
             super(context);
             for (int i = 0; i < 9; i++) slots[i] = new RectF();
-            stroke.setStyle(Paint.Style.STROKE);
-            text.setColor(Color.WHITE);
-            text.setTextAlign(Paint.Align.CENTER);
-            setBackgroundColor(Color.rgb(28, 24, 20));
+            pixel.setFilterBitmap(false);
+            text.setTypeface(android.graphics.Typeface.MONOSPACE);
+            setBackgroundColor(Color.BLACK);
         }
 
         @Override protected void onAttachedToWindow() {
@@ -185,229 +182,408 @@ public final class BottomScreen implements DisplayManager.DisplayListener {
 
         @Override protected void onDetachedFromWindow() {
             handler.removeCallbacks(tick);
-            // Leave nothing pressed behind.
-            heldButtons = 0; lt = 0; rt = 0;
-            try { nativeHold(0); nativeTriggers(0, 0); } catch (UnsatisfiedLinkError ignored) { }
             super.onDetachedFromWindow();
         }
 
-        private void refresh() {
-            boolean now;
-            try {
-                now = nativeSnapshot(snap);
-            } catch (UnsatisfiedLinkError e) {
-                now = false;   // game library not loaded yet
+        // ---- the game's pictures
+
+        private static Bitmap load(String name) {
+            for (String folder : new String[] { "res\\1_2_2\\", "res\\" }) {
+                byte[] data = nativeGameFile(folder + name);
+                if (data == null) continue;
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inScaled = false;
+                Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+                if (bitmap != null) return bitmap;
             }
-            if (now) {
-                float x = snap[20], z = snap[22];
-                float[] last = trail.isEmpty() ? null : trail.get(trail.size() - 1);
-                if (last == null || Math.hypot(x - last[0], z - last[1]) >= 1.0) {
-                    if (last != null && Math.hypot(x - last[0], z - last[1]) > 64) {
-                        trail.clear();   // new world or teleport
-                    }
-                    trail.add(new float[] { x, z });
-                    if (trail.size() > 2000) trail.remove(0);
-                }
-            } else if (live) {
-                trail.clear();
+            return null;
+        }
+
+        /** Once the game is running; tried again every second until all are there. */
+        private void loadPictures() {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (markers != null || now < nextLoad) return;
+            nextLoad = now + 1000;
+            if (font == null && (font = load("font\\default.png")) != null) measureFont();
+            if (icons == null) icons = load("gui\\icons.png");
+            if (terrain == null) terrain = load("terrain.png");
+            if (items == null) items = load("gui\\items.png");
+            if (parchment == null) parchment = load("misc\\mapbg.png");
+            if (font != null && icons != null && terrain != null && items != null
+                    && parchment != null) {
+                markers = load("misc\\mapicons.png");
             }
-            live = now;
+            pictures.clear();
             invalidate();
         }
 
+        private void measureFont() {
+            int cell = font.getWidth() / 16;
+            for (int c = 0; c < 256; c++) {
+                int last = -1;
+                for (int x = 0; x < cell; x++) {
+                    for (int y = 0; y < cell; y++) {
+                        if ((font.getPixel((c & 15) * cell + x, (c >> 4) * cell + y) >>> 24) > 16) last = x;
+                    }
+                }
+                glyphWidth[c] = c == ' ' ? 4 : (last + 1) * 8 / cell + 1;
+            }
+        }
+
+        // ---- state
+
+        private void refresh() {
+            try {
+                loadPictures();
+                live = nativeSnapshot(snap);
+                int version = nativeMap(mapVersion, mapPixels, mapOrigin);
+                if (version != mapVersion) {
+                    mapVersion = version;
+                    map.setPixels(mapPixels, 0, MAP, 0, 0, MAP, MAP);
+                    if (live) invalidate();
+                }
+            } catch (UnsatisfiedLinkError e) {
+                live = false;   // the game's library isn't loaded yet
+            }
+            if (live != wasLive || !java.util.Arrays.equals(snap, shown)) {
+                wasLive = live;
+                System.arraycopy(snap, 0, shown, 0, SIZE);
+                invalidate();
+            }
+        }
+
         @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
-            float pad = w * 0.03f;
-            float top = h * 0.07f;                 // coordinates line
-            float mapH = h * 0.30f;
-            mapRect.set(pad, top, w - pad, top + mapH);
-            float gridTop = mapRect.bottom + pad;
-            float hotbarH = Math.min((w - 2 * pad) / 9f, h * 0.14f);
-            float gridBottom = h - pad - hotbarH - pad;
-            int cols = 4, rows = keys.length / cols;
-            float cw = (w - pad * (cols + 1)) / cols;
-            float ch = (gridBottom - gridTop - pad * (rows - 1)) / rows;
-            for (int i = 0; i < keys.length; i++) {
-                int c = i % cols, r = i / cols;
-                float l = pad + c * (cw + pad), t = gridTop + r * (ch + pad);
-                keys[i].rect.set(l, t, l + cw, t + ch);
+            // A wide screen gets the panel in the middle, at 4:3.
+            unit = Math.min(w / WIDTH, h / 240f);
+            height = Math.min(h / unit, 300f);
+            boolean roomy = height >= 262f;
+            statsY = 8;
+            hotbarY = roomy ? 31 : 28;
+            xpY = hotbarY + 37;
+            coordsY = xpY + (roomy ? 11 : 9);
+            float top = coordsY + 16 + (roomy ? 7 : 5), side = Math.min(height - 8 - top, 176);
+            mapRect.set(8, top, 8 + side, top + side);
+            for (int i = 0; i < 9; i++) slots[i].set(8 + i * 34, hotbarY, 40 + i * 34, hotbarY + 32);
+            float left = mapRect.right + 9, each = (side - 2 * 6) / 3;
+            for (int i = 0; i < 3; i++) {
+                buttons[i].set(left, top + i * (each + 6), 312, top + i * (each + 6) + each);
             }
-            float sw = (w - 2 * pad) / 9f;
-            float st = h - pad - hotbarH;
-            for (int i = 0; i < 9; i++) {
-                slots[i].set(pad + i * sw + 3, st, pad + (i + 1) * sw - 3, st + hotbarH);
+        }
+
+        // ---- drawing
+
+        private void box(Canvas canvas, float x, float y, float w, float h, int color) {
+            fill.setColor(color);
+            canvas.drawRect(x, y, x + w, y + h, fill);
+        }
+
+        private void blit(Canvas canvas, Bitmap from, int sx, int sy, int sw, int sh, float x,
+                          float y, float w, float h) {
+            // Sheets of a higher resolution keep the same layout.
+            int scale = Math.max(1, from.getWidth() / (from == font ? 128 : from == markers ? 32 : 256));
+            src.set(sx * scale, sy * scale, (sx + sw) * scale, (sy + sh) * scale);
+            dst.set(x, y, x + w, y + h);
+            canvas.drawBitmap(from, src, dst, pixel);
+        }
+
+        /** A raised box: black outline, white top left, grey bottom right. */
+        private void raised(Canvas canvas, float x, float y, float w, float h, boolean down) {
+            box(canvas, x, y, w, h, Color.BLACK);
+            box(canvas, x + 1, y + 1, w - 2, h - 2, down ? DARK : LIGHT);
+            box(canvas, x + 3, y + 3, w - 4, h - 4, down ? LIGHT : DARK);
+            box(canvas, x + 3, y + 3, w - 6, h - 6, down ? 0xFFA8A8A8 : FACE);
+        }
+
+        private float width(String s) {
+            float w = 0;
+            for (int i = 0; i < s.length(); i++) w += glyphWidth[s.charAt(i) & 255];
+            return w;
+        }
+
+        private void glyphs(Canvas canvas, String s, float x, float y, int color) {
+            pixel.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.MULTIPLY));
+            for (int i = 0; i < s.length(); i++) {
+                int c = s.charAt(i) & 255;
+                if (c != ' ') blit(canvas, font, (c & 15) * 8, (c >> 4) * 8, 8, 8, x, y, 8, 8);
+                x += glyphWidth[c];
             }
-            text.setTextSize(Math.max(18f, h * 0.026f));
+            pixel.setColorFilter(null);
+        }
+
+        private void write(Canvas canvas, String s, float x, float y, int color) {
+            if (font == null) {
+                text.setColor(color);
+                text.setTextSize(9);
+                canvas.drawText(s, x, y + 8, text);
+                return;
+            }
+            glyphs(canvas, s, x + 1, y + 1, 0xFF000000 | (color >> 2 & 0x3F3F3F));
+            glyphs(canvas, s, x, y, color);
+        }
+
+        private void writeCentered(Canvas canvas, String s, float cx, float y, int color) {
+            text.setTextSize(9);
+            write(canvas, s, cx - (font == null ? text.measureText(s) : width(s)) / 2, y, color);
         }
 
         @Override protected void onDraw(Canvas canvas) {
-            int w = getWidth(), h = getHeight();
-            float ts = text.getTextSize();
-
-            // Coordinates.
-            text.setTextAlign(Paint.Align.CENTER);
-            text.setColor(Color.WHITE);
-            text.setTextSize(ts * 1.15f);
-            String coords = live
-                ? String.format("X %.1f   Y %.1f   Z %.1f", snap[20], snap[21], snap[22])
-                : "Waiting for a world\u2026";
-            canvas.drawText(coords, w / 2f, h * 0.05f, text);
-            text.setTextSize(ts);
-
-            drawMap(canvas);
-
-            // Buttons.
-            for (Key k : keys) {
-                boolean on = k.on;
-                fill.setColor(on ? Color.rgb(96, 128, 64) : Color.rgb(70, 62, 54));
-                canvas.drawRoundRect(k.rect, 16, 16, fill);
-                stroke.setColor(Color.rgb(150, 140, 120));
-                stroke.setStrokeWidth(3);
-                canvas.drawRoundRect(k.rect, 16, 16, stroke);
-                text.setColor(Color.WHITE);
-                float fit = Math.min(1f, (k.rect.width() - 16) / Math.max(1f, text.measureText(k.label)));
-                text.setTextSize(ts * fit);
-                canvas.drawText(k.label, k.rect.centerX(), k.rect.centerY() + ts * fit * 0.35f, text);
-                text.setTextSize(ts);
-            }
-
-            // Hotbar.
-            int selected = live ? (int) snap[1] : -1;
-            for (int i = 0; i < 9; i++) {
-                RectF r = slots[i];
-                fill.setColor(Color.rgb(60, 60, 60));
-                canvas.drawRect(r, fill);
-                stroke.setStrokeWidth(i == selected ? 7 : 3);
-                stroke.setColor(i == selected ? Color.WHITE : Color.rgb(110, 110, 110));
-                canvas.drawRect(r, stroke);
-                int id = live ? (int) snap[2 + i * 2] : 0;
-                int count = live ? (int) snap[3 + i * 2] : 0;
-                if (id != 0) {
-                    text.setTextSize(ts * 0.62f);
-                    text.setColor(Color.rgb(235, 235, 235));
-                    drawWrapped(canvas, ItemNames.name(id), r);
-                    if (count > 1) {
-                        text.setTextAlign(Paint.Align.RIGHT);
-                        text.setTextSize(ts * 0.8f);
-                        text.setColor(Color.WHITE);
-                        canvas.drawText(Integer.toString(count), r.right - 6, r.bottom - 8, text);
-                        text.setTextAlign(Paint.Align.CENTER);
-                    }
-                    text.setTextSize(ts);
-                }
-            }
-            if (live) {
-                int id = (int) snap[2 + selected * 2];
-                text.setColor(Color.rgb(255, 255, 160));
-                canvas.drawText(id != 0 ? ItemNames.name(id) : "", w / 2f, slots[0].top - ts * 0.4f, text);
-            }
-        }
-
-        private void drawWrapped(Canvas canvas, String name, RectF r) {
-            String[] words = name.split(" ");
-            float line = text.getTextSize() * 1.05f;
-            float y = r.top + line;
-            StringBuilder cur = new StringBuilder();
-            for (String word : words) {
-                String next = cur.length() == 0 ? word : cur + " " + word;
-                if (text.measureText(next) > r.width() - 8 && cur.length() > 0) {
-                    canvas.drawText(cur.toString(), r.centerX(), y, text);
-                    y += line;
-                    cur = new StringBuilder(word);
-                    if (y > r.bottom - line * 0.3f) return;
-                } else {
-                    cur = new StringBuilder(next);
-                }
-            }
-            canvas.drawText(cur.toString(), r.centerX(), y, text);
-        }
-
-        /** Trail map: the path walked, north up, the player in the centre. */
-        private void drawMap(Canvas canvas) {
-            fill.setColor(Color.rgb(44, 58, 38));
-            canvas.drawRoundRect(mapRect, 18, 18, fill);
-            stroke.setColor(Color.rgb(150, 140, 120));
-            stroke.setStrokeWidth(3);
-            canvas.drawRoundRect(mapRect, 18, 18, stroke);
-            if (!live) return;
-            float cx = mapRect.centerX(), cy = mapRect.centerY();
-            float px = snap[20], pz = snap[22];
-            float scale = 3f;  // pixels per block
             canvas.save();
-            canvas.clipRect(mapRect);
-            // Grid every 16 blocks (chunk borders).
-            stroke.setStrokeWidth(1);
-            stroke.setColor(Color.rgb(58, 74, 50));
-            float span = mapRect.width() / scale / 2 + 16;
-            for (float gx = (float) Math.floor((px - span) / 16) * 16; gx < px + span; gx += 16) {
-                float sx = cx + (gx - px) * scale;
-                canvas.drawLine(sx, mapRect.top, sx, mapRect.bottom, stroke);
-            }
-            for (float gz = (float) Math.floor((pz - span) / 16) * 16; gz < pz + span; gz += 16) {
-                float sy = cy + (gz - pz) * scale;
-                canvas.drawLine(mapRect.left, sy, mapRect.right, sy, stroke);
-            }
-            if (trail.size() > 1) {
-                Path path = new Path();
-                float[] p0 = trail.get(0);
-                path.moveTo(cx + (p0[0] - px) * scale, cy + (p0[1] - pz) * scale);
-                for (int i = 1; i < trail.size(); i++) {
-                    float[] p = trail.get(i);
-                    path.lineTo(cx + (p[0] - px) * scale, cy + (p[1] - pz) * scale);
-                }
-                stroke.setStrokeWidth(4);
-                stroke.setColor(Color.rgb(230, 200, 90));
-                canvas.drawPath(path, stroke);
-            }
-            fill.setColor(Color.WHITE);
-            canvas.drawCircle(cx, cy, 9, fill);
+            canvas.translate((getWidth() - WIDTH * unit) / 2, (getHeight() - height * unit) / 2);
+            canvas.scale(unit, unit);
+            raised(canvas, 0, 0, WIDTH, height, false);
+            drawStats(canvas);
+            drawHotbar(canvas);
+            box(canvas, 3, coordsY, WIDTH - 6, 16, 0xFF3C3C3C);
+            box(canvas, 3, coordsY, WIDTH - 6, 1, 0xFF282828);
+            writeCentered(canvas, live
+                    ? "X: " + (int) Math.floor(snap[POS_X]) + ", Y: "
+                        + (int) Math.floor(snap[POS_Y] + 0.01f)
+                        + ", Z: " + (int) Math.floor(snap[POS_Z])
+                    : "Minecraft: Xbox 360 Edition", WIDTH / 2, coordsY + 4, Color.WHITE);
+            drawMap(canvas);
+            for (int i = 0; i < 3; i++) drawButton(canvas, i);
             canvas.restore();
-            text.setColor(Color.rgb(200, 200, 200));
-            canvas.drawText("N", cx, mapRect.top + text.getTextSize() * 1.1f, text);
         }
+
+        /** Armour over the hearts on the left, hunger on the right, the level between. */
+        private void drawStats(Canvas canvas) {
+            if (icons == null) return;
+            final float size = 11.25f, step = 10f;
+            int health = live ? (int) snap[HEALTH] : 0, food = live ? (int) snap[FOOD] : 0;
+            int armor = live ? (int) snap[ARMOR] : 0;
+            for (int i = 0; i < 10; i++) {
+                float x = 9 + i * step;
+                if (armor > 0) {
+                    int sx = armor >= i * 2 + 2 ? 34 : armor == i * 2 + 1 ? 25 : 16;
+                    blit(canvas, icons, sx, 9, 9, 9, x, statsY - 1, size, size);
+                }
+                float y = armor > 0 ? statsY + 10 : statsY + 6;
+                blit(canvas, icons, 16, 0, 9, 9, x, y, size, size);
+                if (health >= i * 2 + 2) blit(canvas, icons, 52, 0, 9, 9, x, y, size, size);
+                else if (health == i * 2 + 1) blit(canvas, icons, 61, 0, 9, 9, x, y, size, size);
+                x = 311 - size - i * step;
+                blit(canvas, icons, 16, 27, 9, 9, x, y, size, size);
+                if (food >= i * 2 + 2) blit(canvas, icons, 52, 27, 9, 9, x, y, size, size);
+                else if (food == i * 2 + 1) blit(canvas, icons, 61, 27, 9, 9, x, y, size, size);
+            }
+            // Experience, under the hotbar.
+            blit(canvas, icons, 0, 64, 182, 5, 8, xpY, 304, 7);
+            int filled = live ? Math.round(snap[PROGRESS] * 182) : 0;
+            if (filled > 0) blit(canvas, icons, 0, 69, filled, 5, 8, xpY, filled * 304f / 182, 7);
+            int level = live ? (int) snap[LEVEL] : 0;
+            if (level > 0 && font != null) {
+                String s = Integer.toString(level);
+                float x = -width(s) / 2, y = statsY + 7;
+                canvas.save();
+                canvas.translate(WIDTH / 2, y);
+                canvas.scale(1.4f, 1.4f);
+                glyphs(canvas, s, x + 1, 0, Color.BLACK);
+                glyphs(canvas, s, x - 1, 0, Color.BLACK);
+                glyphs(canvas, s, x, 1, Color.BLACK);
+                glyphs(canvas, s, x, -1, Color.BLACK);
+                glyphs(canvas, s, x, 0, 0xFF80FF20);
+                canvas.restore();
+            }
+        }
+
+        private void drawHotbar(Canvas canvas) {
+            int selected = live ? (int) snap[SELECTED] : -1;
+            for (int i = 0; i < 9; i++) {
+                float x = slots[i].left, y = slots[i].top;
+                box(canvas, x, y, 32, 32, SLOT_DARK);
+                box(canvas, x + 2, y + 2, 30, 30, LIGHT);
+                box(canvas, x + 2, y + 2, 28, 28, SLOT_FACE);
+                if (i == selected) {
+                    for (int k = 0; k < 2; k++) {
+                        int color = k == 0 ? 0xFF1C6010 : 0xFF50E030;
+                        float in = k == 0 ? 2 : -1, thick = k == 0 ? 1 : 3, side = 32 - 2 * in;
+                        box(canvas, x + in, y + in, side, thick, color);
+                        box(canvas, x + in, y + 32 - in - thick, side, thick, color);
+                        box(canvas, x + in, y + in, thick, side, color);
+                        box(canvas, x + 32 - in - thick, y + in, thick, side, color);
+                    }
+                }
+                if (!live) continue;
+                int id = (int) snap[SLOTS + i * 3], count = (int) snap[SLOTS + i * 3 + 1];
+                int damage = (int) snap[SLOTS + i * 3 + 2];
+                if (id == 0) continue;
+                Bitmap picture = picture(id, damage);
+                if (picture != null) {
+                    dst.set(x + 4, y + 4, x + 28, y + 28);
+                    canvas.drawBitmap(picture, null, dst, pixel);
+                }
+                float wear = ItemIcons.wear(id, damage);
+                if (wear >= 0) {
+                    box(canvas, x + 5, y + 26, 22, 2, Color.BLACK);
+                    box(canvas, x + 5, y + 26, 22 * (1 - wear), 1,
+                            Color.rgb((int) (255 * wear), (int) (255 * (1 - wear)), 0));
+                }
+                if (count > 1) {
+                    String s = Integer.toString(count);
+                    write(canvas, s, x + 31 - (font == null ? 6 * s.length() : width(s)), y + 22,
+                            Color.WHITE);
+                }
+            }
+        }
+
+        // ---- item pictures
+
+        private Bitmap picture(int id, int damage) {
+            // Tools: the wear is drawn on top, the picture stays the same.
+            int key = id << 16 | (ItemIcons.wear(id, 1) >= 0 ? 0 : damage & 0xFFFF);
+            Bitmap known = pictures.get(key);
+            if (known != null) return known;
+            if (terrain == null || items == null) return null;
+            Bitmap made;
+            int top = ItemIcons.cube(id, damage, 0);
+            if (top >= 0) {
+                made = cube(id, damage, top, ItemIcons.cube(id, damage, 1));
+            } else {
+                int tile = id < 256 ? ItemIcons.flatBlock(id, damage) : ItemIcons.item(id, damage);
+                if (tile < 0) return null;
+                made = flat(id < 256 ? terrain : items, tile,
+                        id < 256 ? ItemIcons.tint(id, damage, true) : 0xFFFFFFFF, id >= 256);
+            }
+            pictures.put(key, made);
+            return made;
+        }
+
+        private static int shade(int c, int tint, float light) {
+            int r = (int) ((c >> 16 & 255) * (tint >> 16 & 255) / 255 * light);
+            int g = (int) ((c >> 8 & 255) * (tint >> 8 & 255) / 255 * light);
+            int b = (int) ((c & 255) * (tint & 255) / 255 * light);
+            return c & 0xFF000000 | r << 16 | g << 8 | b;
+        }
+
+        private static Bitmap flat(Bitmap sheet, int tile, int tint, boolean item) {
+            int size = sheet.getWidth() / 16;
+            int[] p = new int[size * size];
+            sheet.getPixels(p, 0, size, tile % 16 * size, tile / 16 * size, size, size);
+            for (int i = 0; i < p.length; i++) {
+                // The clock's sky is a placeholder colour in the sheet.
+                if (item && (p[i] & 0xFFFFFF) == 0xFF00FF) p[i] = 0xFF7BA4FF;
+                p[i] = shade(p[i], tint, 1f);
+            }
+            return Bitmap.createBitmap(p, size, size, Bitmap.Config.ARGB_8888);
+        }
+
+        /** A block as the game's inventory shows it: from a corner, lit from the top. */
+        private Bitmap cube(int id, int damage, int top, int side) {
+            final int s = 96, tile = terrain.getWidth() / 16;
+            float h = ItemIcons.height(id);
+            int topTint = ItemIcons.tint(id, damage, true), sideTint = ItemIcons.tint(id, damage, false);
+            int[] out = new int[s * s];
+            for (int y = 0; y < s; y++) {
+                for (int x = 0; x < s; x++) {
+                    float fx = (x + 0.5f) / s, fy = (y + 0.5f) / s;
+                    float ty = fy - (1 - h) / 2;   // a lower block's top is further down
+                    float u = (4 * ty + 2 * fx - 1) / 2, v = (4 * ty - 2 * fx + 1) / 2;
+                    int which = side, tint = sideTint;
+                    float light;
+                    if (u >= 0 && u < 1 && v >= 0 && v < 1) {
+                        which = top; tint = topTint; light = 1f;
+                    } else if (fx < 0.5f) {
+                        u = 2 * fx; v = (fy - 0.25f - u * 0.25f) * 2; light = 0.8f;
+                    } else {
+                        u = 2 * (fx - 0.5f); v = (fy - 0.5f + u * 0.25f) * 2; light = 0.6f;
+                    }
+                    if (u < 0 || u >= 1 || v >= 1 || v < (which == top && light == 1f ? 0 : 1 - h)) continue;
+                    int c = terrain.getPixel(which % 16 * tile + (int) (u * tile),
+                            which / 16 * tile + (int) (v * tile));
+                    if ((c >>> 24) > 16) out[y * s + x] = shade(c, tint, light);
+                }
+            }
+            return Bitmap.createBitmap(out, s, s, Bitmap.Config.ARGB_8888);
+        }
+
+        // ---- map and buttons
+
+        /** Drawn like a held map: parchment, the land seen so far, and the player's arrow. */
+        private void drawMap(Canvas canvas) {
+            float side = mapRect.width(), inset = side * 7 / 142, area = side - 2 * inset;
+            if (parchment != null) {
+                canvas.drawBitmap(parchment, null, mapRect, pixel);
+            } else {
+                box(canvas, mapRect.left, mapRect.top, side, side, 0xFFE2D6AE);
+            }
+            if (!live) return;
+            float px = snap[POS_X] - mapOrigin[0], pz = snap[POS_Z] - mapOrigin[1];
+            // Near: 64 blocks across, else all 128, always inside the map.
+            float across = mapClose ? 64 : 112;
+            float x0 = Math.max(0, Math.min(MAP - across, px - across / 2));
+            float z0 = Math.max(0, Math.min(MAP - across, pz - across / 2));
+            float scale = area / across;
+            canvas.save();
+            canvas.clipRect(mapRect.left + inset, mapRect.top + inset, mapRect.right - inset,
+                    mapRect.bottom - inset);
+            dst.set(0, 0, MAP * scale, MAP * scale);
+            dst.offset(mapRect.left + inset - x0 * scale, mapRect.top + inset - z0 * scale);
+            canvas.drawBitmap(map, null, dst, pixel);
+            canvas.restore();
+            if (px < x0 || pz < z0 || px > x0 + across || pz > z0 + across) return;
+            canvas.save();
+            canvas.translate(mapRect.left + inset + (px - x0) * scale,
+                    mapRect.top + inset + (pz - z0) * scale);
+            // Yaw 0 faces south, down on the map; sixteen steps like the game.
+            canvas.rotate(Math.round(snap[YAW] / 22.5f) * 22.5f + 180);
+            if (markers != null) {
+                blit(canvas, markers, 0, 0, 8, 8, -6, -6, 12, 12);
+            } else {
+                box(canvas, -2, -4, 4, 8, Color.WHITE);
+            }
+            canvas.restore();
+        }
+
+        private void drawButton(Canvas canvas, int i) {
+            RectF r = buttons[i];
+            boolean down = pressed == i;
+            raised(canvas, r.left, r.top, r.width(), r.height(), down);
+            float cx = r.centerX(), cy = r.centerY() + (down ? 1 : 0);
+            if (i == 2) {
+                for (int k = 0; k < 2; k++) {
+                    float x = k == 0 ? cx - 12 : cx + 4;
+                    box(canvas, x, cy - 13, 8, 26, 0xFF8B8B8B);
+                    box(canvas, x, cy - 13, 8, 2, 0xFF5A5A5A);
+                }
+            } else if (terrain != null) {
+                int tile = i == 0 ? 27 : 43;   // a chest's front, a crafting table's top
+                box(canvas, cx - 17, cy - 17, 34, 34, 0xFF202020);
+                blit(canvas, terrain, tile % 16 * 16, tile / 16 * 16, 16, 16, cx - 16, cy - 16, 32, 32);
+            } else {
+                writeCentered(canvas, i == 0 ? "Inventory" : "Crafting", cx, cy - 4, Color.WHITE);
+            }
+        }
+
+        // ---- touch
 
         @Override public boolean onTouchEvent(MotionEvent e) {
             int action = e.getActionMasked();
-            int index = e.getActionIndex();
-            float x = e.getX(index), y = e.getY(index);
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-                for (int i = 0; i < 9; i++) {
-                    if (slots[i].contains(x, y)) {
-                        nativeSelect(i);
+                float x = (e.getX(e.getActionIndex()) - (getWidth() - WIDTH * unit) / 2) / unit;
+                float y = (e.getY(e.getActionIndex()) - (getHeight() - height * unit) / 2) / unit;
+                try {
+                    for (int i = 0; i < 9; i++) {
+                        if (x >= slots[i].left - 1 && x < slots[i].left + 33
+                                && y >= hotbarY - 2 && y < hotbarY + 35) {
+                            nativeSelect(i);
+                            return true;
+                        }
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        if (!buttons[i].contains(x, y)) continue;
+                        nativeToggle(i);
+                        pressed = i;
+                        invalidate();
+                        postDelayed(() -> { pressed = -1; invalidate(); }, 150);
                         return true;
                     }
+                } catch (UnsatisfiedLinkError ignored) {
+                    return true;   // the game's library isn't loaded yet
                 }
-                for (Key k : keys) {
-                    if (!k.rect.contains(x, y)) continue;
-                    if (k.toggle) {
-                        k.on = !k.on;
-                        heldButtons = k.on ? (heldButtons | k.buttons) : (heldButtons & ~k.buttons);
-                        nativeHold(heldButtons);
-                    } else if (k.trigger != 0) {
-                        k.on = true;
-                        if (k.trigger == 1) lt = 255; else rt = 255;
-                        nativeTriggers(lt, rt);
-                    } else {
-                        k.on = true;
-                        nativePress(k.buttons, 120);
-                        postDelayed(() -> { k.on = false; invalidate(); }, 150);
-                    }
+                if (mapRect.contains(x, y)) {
+                    mapClose = !mapClose;
                     invalidate();
-                    return true;
                 }
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
-                    || action == MotionEvent.ACTION_CANCEL) {
-                // Release triggers whose finger lifted (or all, on cancel).
-                for (Key k : keys) {
-                    if (k.trigger == 0 || !k.on) continue;
-                    if (action == MotionEvent.ACTION_CANCEL || k.rect.contains(x, y)
-                            || action == MotionEvent.ACTION_UP) {
-                        k.on = false;
-                        if (k.trigger == 1) lt = 0; else rt = 0;
-                    }
-                }
-                nativeTriggers(lt, rt);
-                invalidate();
-                return true;
             }
             return true;
         }

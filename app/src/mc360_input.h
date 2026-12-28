@@ -31,6 +31,7 @@
 
 #include <rex/cvar.h>
 #include <rex/input/mnk/mnk_input_driver.h>
+#include <rex/kernel/xam/module.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/xmemory.h>
@@ -450,6 +451,42 @@ class MenuButtons {
       if (!memory_.Read32(player + kXuiNext, player)) break;
     }
     return false;
+  }
+
+  enum class Screen { kNone, kInventory, kCrafting, kPause, kOther };
+
+  // Which game screen is open for the local player. Tutorial hints don't count.
+  Screen OpenScreen() {
+    if (!PlayerSceneOpen()) return Screen::kNone;
+    uint32_t base, player;
+    if (!memory_.Read32(root_ + kXuiFirstChild, base) || !base ||
+        !memory_.Read32(base + kXuiFirstChild, player)) {
+      return Screen::kNone;
+    }
+    Screen found = Screen::kNone;
+    for (int i = 0; player && i < 64; ++i) {
+      if (NameIs(player, u"BasePlayer0")) {
+        uint32_t c;
+        if (!memory_.Read32(player + kXuiFirstChild, c)) return found;
+        for (int j = 0; c && j < 64; ++j) {
+          if (Visible(c)) {
+            if (NameIs(c, u"XuiSceneInventory")) return Screen::kInventory;
+            if (NameIs(c, u"XuiCraftingPanel")) return Screen::kCrafting;
+            // The pause menu's background, also behind its submenus.
+            if (NameIs(c, u"XuiDarkOverlay") || NameIs(c, u"ScenePause")) return Screen::kPause;
+            if (!NameIs(c, u"XuiBlankScene") && !NameIs(c, u"ChatScene") &&
+                !NameIs(c, u"XuiSceneContainer") && !NameIs(c, u"Tooltips") &&
+                !NameIs(c, u"XuiSceneTutorialContainer") && !NameIs(c, u"TutorialPopup")) {
+              found = Screen::kOther;
+            }
+          }
+          if (!memory_.Read32(c + kXuiNext, c)) break;
+        }
+        return found;
+      }
+      if (!memory_.Read32(player + kXuiNext, player)) break;
+    }
+    return found;
   }
 
   std::vector<MenuButton> Collect() {
@@ -1473,14 +1510,14 @@ class JavaKeys {
     // Moving onto a button focuses it; clicking it selects it.
     if (hovered && moved) {
       list_target_ = hovered->elem;
-      list_target_until_ = now + 1.5;
+      list_target_until_ = now + (touch_mode_ ? 6.0 : 1.5);
     }
     PollClicks();
     const bool clicked = click_latched_;
     click_latched_ = false;
     if (clicked && hovered) {
       list_target_ = hovered->elem;
-      list_target_until_ = now + 1.5;
+      list_target_until_ = now + (touch_mode_ ? 6.0 : 1.5);
       list_click_ = true;
       list_drag_ = hovered->slider ? hovered->elem : 0;
       if (list_drag_) list_click_ = false;  // a slider takes the click as a value
@@ -1500,6 +1537,11 @@ class JavaKeys {
       list_drag_pending_ = false;
       DragSlider(*focused, gx);
     }
+    // At a low frame rate the steps take longer: keep going for as long as the
+    // focus is still moving, or a tap on a far item stops half way.
+    const uint32_t focused_elem = focused ? focused->elem : 0;
+    if (list_target_ && focused_elem != list_last_focus_) list_target_until_ = now + (touch_mode_ ? 6.0 : 1.5);
+    list_last_focus_ = focused_elem;
     if (now > list_target_until_) {
       list_target_ = 0;
       list_click_ = false;
@@ -1715,6 +1757,16 @@ class JavaKeys {
         continue;
       }
       if (touch_mode_) TouchTick(Now());
+      if (touch_mode_ && rex::kernel::xam::xeXamIsUIActive()) {
+        // A system pop-up is open: press nothing. A step or click still pending
+        // for the menu behind it would operate the pop-up's own buttons.
+        list_target_ = 0;
+        list_click_ = click_latched_ = false;
+        list_drag_ = 0;
+        list_drag_pending_ = false;
+        craft_target_tab_ = craft_target_slot_ = -1;
+        continue;
+      }
       if (!touch_mode_) LookTick(Now());
       MenuTick(Now());
       ListTick(Now());
@@ -1771,6 +1823,7 @@ class JavaKeys {
   bool list_active_ = false;
   double list_scan_ = 0, list_target_until_ = 0;
   uint32_t list_target_ = 0;
+  uint32_t list_last_focus_ = 0;
   bool list_click_ = false, list_esc_was_ = false;
   uint32_t list_drag_ = 0;
   bool list_drag_pending_ = false;

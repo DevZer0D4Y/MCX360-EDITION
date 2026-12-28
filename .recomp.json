@@ -21,6 +21,7 @@
     "Windows",
     "Linux",
     "macOS",
+    "Android",
     "iOS"
   ],
   "toolchain": "ReXGlue",

@@ -46,6 +46,9 @@ elseif(ANDROID)
     # libmain.so, which is what SDLActivity's default getLibraries() loads.
     add_library(mc360 SHARED ${MC360_SOURCES})
     set_target_properties(mc360 PROPERTIES OUTPUT_NAME main)
+    # Every recompiled guest call (20,000 functions) went through the PLT, which
+    # cost up to a fifth of a busy guest thread's time.
+    target_link_options(mc360 PRIVATE -Wl,-Bsymbolic-functions)
 else()
     add_executable(mc360 ${MC360_SOURCES})
 endif()

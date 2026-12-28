@@ -84,6 +84,8 @@
         android:theme="@style/AppTheme"
         android:enableOnBackInvokedCallback="false"
         android:hardwareAccelerated="true" >
+        <!-- Lets the shell profile the game; no effect otherwise. -->
+        <profileable android:shell="true" />
 
         <!-- Example of setting SDL hints from AndroidManifest.xml:
         <meta-data android:name="SDL_ENV.SDL_ANDROID_TRAP_BACK_BUTTON" android:value="0"/>

@@ -13,11 +13,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <rex/cvar.h>
 #include <rex/cvar_defaults.h>
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <memory>
+#include <rex/kernel/xam/module.h>
+#include <rex/system/flags.h>
 #include "mc360_input.h"
 #include <rex/input/input_system.h>
 #include <rex/ui/imgui_drawer.h>
@@ -45,9 +48,10 @@
 
 #define MC360_DESKTOP (!MC360_IOS && !MC360_ANDROID)
 
-// Phones stretch the 16:9 picture over their ~20:9 panels (iOS release
-// behaviour); handhelds and desktop windows keep the aspect.
-#if MC360_IOS
+// Phones and Android handhelds fill the whole panel with the 16:9 picture,
+// whatever its shape (20:9 phones, 4:3 handhelds); desktop windows keep the
+// aspect.
+#if MC360_IOS || MC360_ANDROID
 #define MC360_LETTERBOX_DEFAULT "false"
 #else
 #define MC360_LETTERBOX_DEFAULT "true"
@@ -113,6 +117,9 @@ class Mc360TouchMenu : public rex::ui::WindowInputListener {
       case rex::ui::TouchEvent::Action::kCancel: action = 3; break;
     }
     if (action != 0 && !keys_->TouchActive()) return;
+    // A dialog drawn over the game takes the tap: without this it also pressed
+    // whatever menu item happened to be behind the dialog's button.
+    if (action == 0 && rex::kernel::xam::xeXamIsUIActive()) return;
     if (keys_->OnTouch(action, e.pointer_id(), e.x(), e.y(), w->GetActualPhysicalWidth(),
                        w->GetActualPhysicalHeight())) {
       e.set_handled(true);
@@ -155,6 +162,14 @@ class Mc360App : public rex::ReXApp {
   // Developer debug channel (see mc360_debug.h), only with MCX360_DEBUG=1.
   void OnPostLaunchModule(rex::system::XThread* thread) override {
     (void)thread;
+    // The game caches "is this the full version" in a byte that starts as 0 and
+    // is only filled in by a licence check it makes once a profile is ready. On
+    // Android the title menu is built before that check, so it came up as the
+    // trial ("Unlock Full Game"). Start with the answer the check would give.
+    if (REXCVAR_GET(license_mask) & 1) {
+      constexpr uint32_t kIsFullVersion = 0x82BC98F8;  // TU9; see sub_8264B288
+      *runtime()->memory()->TranslateVirtual<uint8_t*>(kIsFullVersion) = 1;
+    }
 #if MC360_DESKTOP
     // Java-style keyboard extras (number keys for the hotbar, ...).
     // MCX360_TOUCH_TEST=1: also take the touch path (driven by the debug
@@ -196,7 +211,13 @@ class Mc360App : public rex::ReXApp {
     });
 #endif
     const char* dbg = std::getenv("MCX360_DEBUG");
-    if (dbg && dbg[0] && dbg[0] != '0') {
+    bool debug_on = dbg && dbg[0] && dbg[0] != '0';
+#if MC360_ANDROID
+    // No environment to set there: a file named debug/on enables it.
+    std::error_code debug_ec;
+    debug_on = debug_on || std::filesystem::exists(Mc360DataDir() / "debug" / "on", debug_ec);
+#endif
+    if (debug_on) {
       debug_ = std::make_unique<Mc360Debug>(
           app_context(), [this] { return runtime(); }, Mc360DataDir() / "debug");
       REXLOG_INFO("MCX360 debug channel active");
@@ -248,6 +269,11 @@ class Mc360App : public rex::ReXApp {
   // Info.plist), so that is where the extracted game is dropped.
   // Runs after the config file has been loaded, unlike OnConfigurePaths.
   void OnPostInitLogging() override {
+#if MC360_ANDROID
+    // Always the full game, even if an old settings file on the device says
+    // otherwise (a file value outranks the default set in OnConfigurePaths).
+    rex::cvar::SetFlagByName("license_mask", "1");
+#endif
 #if defined(_WIN32)
     {
       // Same folder as the log: "logs" next to the exe (see ReXApp).
@@ -321,6 +347,24 @@ class Mc360App : public rex::ReXApp {
     // (read-only, signed) bundle, so settings can be changed without a rebuild.
     paths.config_path = documents / "mc360.toml";
 
+#if MC360_ANDROID
+    // Earlier versions wrote "present_letterbox = true" into the settings file,
+    // which leaves bars. Switch that line over once; a later edit is kept.
+    {
+      const std::string marker = "# (fill-screen default applied)";
+      std::string text;
+      if (std::ifstream in(paths.config_path, std::ios::binary); in) {
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      }
+      if (!text.empty() && text.find(marker) == std::string::npos) {
+        const std::string old_line = "\npresent_letterbox = true";
+        if (const size_t at = text.find(old_line); at != std::string::npos) {
+          text.replace(at, old_line.size(), "\n" + marker + "\npresent_letterbox = false");
+          std::ofstream(paths.config_path, std::ios::binary | std::ios::trunc) << text;
+        }
+      }
+    }
+#endif
     if (!std::filesystem::exists(paths.config_path)) {
       std::ofstream out(paths.config_path);
       if (out) {
@@ -341,6 +385,9 @@ class Mc360App : public rex::ReXApp {
                "#   present_letterbox = true  -> keep aspect, pillars down the sides\n"
                "# To fill without distorting, keep letterbox on and crop instead:\n"
                "#   present_allow_overscan_cutoff = true\n"
+#if MC360_ANDROID
+               "# (fill-screen default applied)\n"
+#endif
                "present_letterbox = " MC360_LETTERBOX_DEFAULT "\n"
                "\n"
                "# Render target path: \"fbo\" uses host render targets (hardware MSAA\n"

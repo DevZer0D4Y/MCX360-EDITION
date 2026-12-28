@@ -9,7 +9,7 @@ android {
         applicationId "com.devz.mc360"
         // Vulkan 1.1 and ASharedMemory_create are both API 26+; the native
         // libraries are built against android-28.
-        minSdk 28
+        minSdk 29
         targetSdk 35
         versionCode 1
         versionName "1.0"

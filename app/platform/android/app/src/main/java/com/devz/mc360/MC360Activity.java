@@ -117,111 +117,45 @@ public class MC360Activity extends SDLActivity {
         super.setOrientationBis(w, h, resizable, "LandscapeLeft LandscapeRight");
     }
 
-    /**
-     * Logs go to Download/MCX360-logs: a folder every file manager shows (on
-     * Android 11+ Android/data is hidden), so players can always send them.
-     * Holds Android's own log for the app, the game log, and startup.txt, a
-     * line per startup step so even a crash before any log names its step.
-     */
-    private static File logsDir;
-
-    static File logsDir(android.content.Context c) {
-        if (logsDir != null) return logsDir;
-        File dir = new File(Environment.getExternalStoragePublicDirectory(
-                Environment.DIRECTORY_DOWNLOADS), "MCX360-logs");
-        if (!dir.mkdirs() && !dir.isDirectory()) {
-            File priv = c.getExternalFilesDir(null);
-            dir = new File(priv != null ? priv : c.getFilesDir(), "userdata/logs");
-            dir.mkdirs();
+    /** The game's log, next to the game files: MCX360/logs. */
+    private File logsDir() {
+        File base = getFilesDir();
+        if (sharedFolderInUse) {
+            base = sharedFolder();
+        } else if (getExternalFilesDir(null) != null) {
+            base = getExternalFilesDir(null);
         }
-        logsDir = dir;
+        File dir = new File(base, "logs");
+        dir.mkdirs();
         return dir;
     }
 
-    // Startup status, also drawn over the game for the first minute so a
-    // player can read it even when no log file can be written.
-    private static final StringBuilder statusText = new StringBuilder();
-    private static android.widget.TextView statusView;
-
-    static void breadcrumb(android.content.Context c, String step) {
-        Log.i(TAG, "step: " + step);
-        String line = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                .format(new java.util.Date()) + "  " + step;
-        try (java.io.FileWriter w = new java.io.FileWriter(new File(logsDir(c), "startup.txt"), true)) {
-            w.write(line + "\n");
-        } catch (Exception e) {
-            line += "   [log file NOT written: " + e.getMessage() + "]";
-        }
-        synchronized (statusText) {
-            statusText.append(line).append('\n');
-        }
-        final android.widget.TextView v = statusView;
-        if (v != null) v.post(() -> {
-            synchronized (statusText) { v.setText(statusText.toString()); }
-        });
-    }
-
-    private void showStatusOverlay() {
-        if (mLayout == null) return;
-        android.widget.TextView v = new android.widget.TextView(this);
-        v.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
-        v.setTextColor(0xFFFFFFFF);
-        v.setBackgroundColor(0xAA000000);
-        v.setPadding(16, 8, 16, 8);
-        synchronized (statusText) { v.setText(statusText.toString()); }
-        mLayout.addView(v, new android.widget.RelativeLayout.LayoutParams(
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-        statusView = v;
-        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-        for (int t = 5; t <= 60; t += 5) {
-            final int secs = t;
-            h.postDelayed(() -> breadcrumb(this, "alive " + secs + " s"), t * 1000L);
-        }
-        h.postDelayed(() -> { v.setVisibility(android.view.View.GONE); statusView = null; },
-                65000L);
-    }
-
-    private void startAndroidLog() {
-        File logs = logsDir(this);
-        rotate(new File(logs, "startup.txt"), new File(logs, "startup_previous.txt"));
-        rotate(new File(logs, "android_log.txt"), new File(logs, "android_log_previous.txt"));
-        rotate(new File(logs, "mc360.log"), new File(logs, "mc360_previous.log"));
-        breadcrumb(this, "start: Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT
-                + "), " + Build.MANUFACTURER + " " + Build.MODEL + ", " + Build.HARDWARE
-                + ", storage access " + hasStorageAccess() + ", data folder "
-                + (sharedFolderInUse ? sharedFolder() : "app-private"));
-        stopOldLogcat();
+    /** If the last run crashed, keeps Android's report of it in MCX360/logs. */
+    private void saveLastCrash() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
         try {
-            Runtime.getRuntime().exec(new String[] {
-                "logcat", "-v", "time", "-r", "8192", "-n", "1", "-f",
-                new File(logs, "android_log.txt").getAbsolutePath()});
-        } catch (Exception e) {
-            breadcrumb(this, "logcat failed: " + e);
-        }
-        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
-        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
-            java.io.StringWriter sw = new java.io.StringWriter();
-            error.printStackTrace(new java.io.PrintWriter(sw));
-            breadcrumb(this, "JAVA CRASH in " + thread.getName() + ": " + sw);
-            if (previous != null) previous.uncaughtException(thread, error);
-        });
-    }
-
-    /** A logcat left running by a run that crashed would keep writing. */
-    private static void stopOldLogcat() {
-        try {
-            Process ps = Runtime.getRuntime().exec(new String[] {"ps", "-A", "-o", "PID=,NAME="});
-            java.io.BufferedReader r = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(ps.getInputStream()));
-            String line;
-            while ((line = r.readLine()) != null) {
-                String[] f = line.trim().split("\\s+");
-                if (f.length == 2 && f[1].equals("logcat")) {
-                    android.os.Process.killProcess(Integer.parseInt(f[0]));
+            android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+            java.util.List<android.app.ApplicationExitInfo> exits =
+                    am.getHistoricalProcessExitReasons(getPackageName(), 0, 1);
+            if (exits.isEmpty()) return;
+            android.app.ApplicationExitInfo exit = exits.get(0);
+            int reason = exit.getReason();
+            if (reason != android.app.ApplicationExitInfo.REASON_CRASH
+                    && reason != android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                    && reason != android.app.ApplicationExitInfo.REASON_ANR) return;
+            File out = new File(logsDir(), "crash.txt");
+            if (out.lastModified() >= exit.getTimestamp()) return;
+            try (java.io.FileOutputStream w = new java.io.FileOutputStream(out)) {
+                w.write((exit + "\n").getBytes());
+                java.io.InputStream trace = exit.getTraceInputStream();
+                if (trace != null) {
+                    byte[] buffer = new byte[65536];
+                    for (int n; (n = trace.read(buffer)) > 0; ) w.write(buffer, 0, n);
+                    trace.close();
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            Log.w(TAG, "last crash not saved", e);
         }
     }
 
@@ -234,18 +168,16 @@ public class MC360Activity extends SDLActivity {
 
     @Override
     protected String[] getArguments() {
-        // The game log next to Android's, in Download/MCX360-logs.
-        return new String[] {"--log_file=" + new File(logsDir(this), "mc360.log").getAbsolutePath()};
+        File log = new File(logsDir(), "mc360.log");
+        rotate(log, new File(logsDir(), "mc360_previous.log"));
+        return new String[] {"--log_file=" + log.getAbsolutePath()};
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         chooseDataFolder();
-        startAndroidLog();
         super.onCreate(savedInstanceState);
-        breadcrumb(this, "activity created (native libraries loaded)");
-        breadcrumb(this, "logs: " + logsDir(this));
-        showStatusOverlay();
+        saveLastCrash();
         if (!sharedFolderInUse) askForStorageAccess();
         bottomScreen = new BottomScreen(this);
         if (getIntent() != null && getIntent().getBooleanExtra("mc360_panel_inline", false)) {
@@ -253,10 +185,69 @@ public class MC360Activity extends SDLActivity {
         }
     }
 
+    /**
+     * Fullscreen, no bars. SDL asks for it once at startup, but Android brings
+     * the bars back in some cases, such as when something opens or gets touched
+     * on the second screen.
+     */
+    static void hideSystemBars(android.view.Window window) {
+        if (window == null) return;
+        android.view.View decor = window.getDecorView();
+        // Android paints a black strip behind each bar, over the picture. If a
+        // bar does show up, only the bar itself should be in the way.
+        window.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.view.WindowManager.LayoutParams params = window.getAttributes();
+            int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            if (params.layoutInDisplayCutoutMode != mode) {
+                params.layoutInDisplayCutoutMode = mode;
+                window.setAttributes(params);
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController bars = decor.getWindowInsetsController();
+            if (bars != null) {
+                bars.setSystemBarsBehavior(
+                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                bars.hide(android.view.WindowInsets.Type.systemBars());
+            }
+        }
+        decor.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+            | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+    }
+
+    /** What the game gets to draw on, for the log: the display, and the window on it. */
+    private void logScreen() {
+        android.util.DisplayMetrics display = new android.util.DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(display);
+        android.view.View decor = getWindow().getDecorView();
+        Log.i(TAG, "display " + display.widthPixels + "x" + display.heightPixels
+            + ", window " + decor.getWidth() + "x" + decor.getHeight());
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        hideSystemBars(getWindow());
+        logScreen();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
-        breadcrumb(this, "resumed (on screen)");
+        hideSystemBars(getWindow());
         if (storageAsked && !sharedFolderInUse && hasStorageAccess()) restartApp();
     }
 

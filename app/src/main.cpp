@@ -6,6 +6,8 @@
 #include "generated/default/mc360_init.h"
 
 #include "mc360_app.h"
+#include "mc360_map.h"
+#include "mc360_perf.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -42,6 +44,24 @@ REXCVAR_DEFINE_STRING(keybind_hotbar_9, "9", "Input/Keybinds/Hotbar", "Hotbar sl
 REXCVAR_DEFINE_STRING(keybind_sprint, "Control", "Input/Keybinds/Java",
                       "Sprint (held with forward; the game's double-tap forward)");
 
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_BOOL(performance_hints, true, "GPU",
+                    "Keep the game's main threads on fast cores and ask Android for the speed "
+                    "60 frames a second needs");
+#endif
+
+// The game's step for one frame, from its main loop. The second screen's map is
+// read first, while nothing else on this thread is under way (mc360_map.h).
+extern "C" REX_FUNC(__imp__sub_82274C48);
+extern "C" REX_FUNC(sub_82274C48) {
+#if defined(__ANDROID__)
+  static mc360::perf::FramePacer pacer;
+  pacer.Frame();
+#endif
+  mc360::map::Poll(ctx, base);
+  __imp__sub_82274C48(ctx, base);
+}
+
 // The Xbox 360 SDK's PIX named-event call is compiled into the retail game. It
 // formats the event text on every call, then drops it unless a PIX capture has
 // registered a callback, which never happens here. The chunk builder calls it
@@ -53,6 +73,37 @@ extern "C" REX_FUNC(sub_8240FF90) {
     return;
   }
   __imp__sub_8240FF90(ctx, base);
+}
+
+// Constructor of a small object made while a world loads. It asks a global
+// (0x82C65568 +4) for an object through vtable slot 12 and uses the answer
+// without a check. With unlucky timing the loading thread gets here before
+// that object exists: it then read address 0 for ever, and the loading screen
+// never ended. Give the other thread the time to finish.
+extern "C" REX_FUNC(__imp__sub_826A2178);
+extern "C" REX_FUNC(sub_826A2178) {
+  constexpr uint32_t kGlobal = 0x82C65568 + 4;
+  for (int tries = 0; tries < 1000; ++tries) {
+    const uint32_t owner = REX_LOAD_U32(kGlobal);
+    if (owner) {
+      PPCContext probe = ctx;
+      probe.r1.u32 -= 512;  // below this function's frame
+      probe.r3.u64 = owner;
+      const uint32_t getter = REX_LOAD_U32(REX_LOAD_U32(owner) + 48);
+      PPCContext& saved = ctx;
+      {
+        PPCContext& ctx = probe;
+        REX_CALL_INDIRECT_FUNC(getter);
+      }
+      (void)saved;
+      if (probe.r3.u32) {
+        if (tries) REXLOG_INFO("world loading: waited {} ms for the game", tries * 10);
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  __imp__sub_826A2178(ctx, base);
 }
 
 // Direct3D's spin-wait step, which every loop that waits for the GPU (fences,

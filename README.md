@@ -1,8 +1,8 @@
-# MCX360 Edition: Minecraft: Xbox 360 Edition for PC, Mac, Linux and iPhone
+# MCX360 Edition: Minecraft: Xbox 360 Edition for PC, Mac, Linux, Android and iPhone
 
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/1733-minecraft-xbox-360-edition/)
 
-A native port of **Minecraft: Xbox 360 Edition (Title Update 9)**, built with the [ReXGlue](https://github.com/rexglue/rexglue-sdk) static recompilation SDK. The Xbox 360 code is recompiled ahead of time to run natively on **Windows, macOS, Linux and iOS**. Graphics run through Vulkan (on Metal via MoltenVK on Apple devices).
+A native port of **Minecraft: Xbox 360 Edition (Title Update 9)**, built with the [ReXGlue](https://github.com/rexglue/rexglue-sdk) static recompilation SDK. The Xbox 360 code is recompiled ahead of time to run natively on **Windows, macOS, Linux, Android and iOS**. Graphics run through Vulkan (on Metal via MoltenVK on Apple devices).
 
 > [!IMPORTANT]
 > **You need your own copy of the game.** This project does not include the game's data files (textures, sounds, worlds, the original `default.xex`). You provide them from a disc and title update you own. This project is not affiliated with Mojang, Microsoft, or 4J Studios.
@@ -24,8 +24,9 @@ YouTube: https://www.youtube.com/@develop_erZ
 | **Windows** | Windows 10 or 11, 64-bit, a GPU with Vulkan 1.2 |
 | **macOS** | macOS 13 or later, Apple Silicon |
 | **Linux** | x86-64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer), Vulkan 1.2 drivers |
+| **Android** | Android 10 or later, 64-bit (arm64), Vulkan graphics. Phones and gaming handhelds. |
 | **iPhone** | iOS 16 or later |
-| **Controls** | Keyboard and mouse, or a controller (Xbox, PlayStation, MFi). iPhone also has touch controls. |
+| **Controls** | Keyboard and mouse, or a controller (Xbox, PlayStation, MFi). Android and iPhone also have touch controls. |
 | **Game files** | Minecraft: Xbox 360 Edition, **disc version** |
 | **Title update** | **TU9** for that disc |
 
@@ -218,6 +219,43 @@ Press **F11** for fullscreen, **F4** to change controls, **F10** for all setting
 - **Black window or a Vulkan error:** check `vulkaninfo --summary` and install the drivers from step 1.
 - **No sound:** the game plays silently if no sound device is available. Make sure PipeWire or PulseAudio is running.
 - **Logs:** the `logs` folder next to `mcx360`.
+
+---
+
+### Android
+
+**Needs:** a 64-bit phone or gaming handheld with Android 10 or later and Vulkan graphics.
+
+#### 1. Install
+
+1. Download **`MCX360-Android.apk`** on the device and open it.
+2. If Android asks, allow your browser or file manager to install unknown apps.
+3. Open **MCX360 Edition**. When it asks for **All files access**, turn it on. The game needs it to read your game folder, and it restarts by itself afterwards.
+
+#### 2. Add your game
+
+The app creates a folder named **`MCX360`** in the internal storage. Copy your folders into it, over USB or with a file manager:
+
+```
+Internal storage/MCX360/
+├── game/          ← everything from Step 1
+├── tu/            ← everything from Step 2
+└── mc360.toml
+```
+
+#### 3. Play
+
+Open the app again. Touch controls appear on the screen, hide when a controller is connected and come back when it's disconnected. The controls built into a handheld count as a controller.
+
+**Two screens (AYN Thor and similar):** the same APK uses the second screen by itself. It shows your health, hunger, hotbar, coordinates and a live map, with buttons for the inventory, crafting and pause. Press a button again to close its screen. On a device with one screen the game simply runs as usual.
+
+Your saves are in `MCX360/userdata`. Copy that folder somewhere safe before moving to a new device.
+
+#### Android troubleshooting
+
+- **The game doesn't find your files:** check that `MCX360/game/default.xex` exists and that **All files access** is on (Settings → Apps → MCX360 Edition → Permissions).
+- **Black bars or a stretched picture:** the picture fills the screen by default. Set `present_letterbox = true` in `mc360.toml` to keep its original shape.
+- **Logs:** `MCX360/logs`.
 
 ---
 
