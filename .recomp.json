@@ -1,0 +1,45 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Minecraft: Xbox 360 Edition",
+  "wikidata": "Q105729657",
+  "system": "Xbox 360",
+  "type": "recomp",
+  "original": {
+    "revision": "Disc with Title Update 9 (0.0.10.1)",
+    "files": [
+      {
+        "name": "default.xex"
+      },
+      {
+        "name": "default.xexp"
+      }
+    ]
+  },
+  "project": "MCX360 Edition",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "Linux",
+    "macOS",
+    "iOS"
+  ],
+  "toolchain": "ReXGlue",
+  "approach": "Static PowerPC recompilation with Vulkan graphics and MoltenVK on Apple devices.",
+  "maintainers": [
+    {
+      "name": "DevZer0D4Y",
+      "link": "https://github.com/DevZer0D4Y"
+    }
+  ],
+  "links": [
+    {
+      "label": "Releases",
+      "url": "https://github.com/DevZer0D4Y/MCX360-EDITION/releases"
+    },
+    {
+      "label": "Installation guide",
+      "url": "https://github.com/DevZer0D4Y/MCX360-EDITION#requirements"
+    }
+  ],
+  "notes": "Use the disc with Title ID 584111F7 and Media ID 7CD33B56. Put the extracted disc in game/ and the matching Title Update 9 files in tu/."
+}
